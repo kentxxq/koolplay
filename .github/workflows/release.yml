@@ -1,0 +1,140 @@
+name: 四端构建与发布
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 校验通过后创建版本标签并发布
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: koolplay-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 构建 ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows, runner: windows-latest }
+          - { platform: android, runner: ubuntu-latest }
+          - { platform: macos, runner: macos-15 }
+          - { platform: ios, runner: macos-15 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          flutter-version: '3.50.4'
+          channel: stable
+      - name: 检查版本及依赖
+        shell: bash
+        run: |
+          set -eu
+          version=$(awk '/^version:/ {split($2,v,"+");print v[1]}' pubspec.yaml)
+          tag="v$version"
+          if [ "$version" = 0.0.1 ]; then tag=v0.01; fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "$tag"; fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          mkdir dist
+          flutter pub get --enforce-lockfile
+      - name: 静态检查和自动化测试
+        if: matrix.platform == 'windows'
+        run: |
+          flutter analyze --no-pub
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          flutter test --no-pub
+      - name: Windows 便携包
+        if: matrix.platform == 'windows'
+        run: |
+          flutter build windows --release --no-pub
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dir = 'build/windows/x64/runner/Release'
+          foreach ($file in 'KoolPlay.exe','smtc_windows.dll','libmpv-2.dll','data/app.so') {
+            if (!(Test-Path "$dir/$file")) { throw "缺少 $file" }
+          }
+          Compress-Archive -Path "$dir/*" -DestinationPath "dist/KoolPlay-$env:TAG-windows-x64.zip"
+      - name: Android 签名 APK
+        if: matrix.platform == 'android'
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          ANDROID_PASSWORD: ${{ secrets.ANDROID_PASSWORD }}
+        run: |
+          set -eu
+          export ANDROID_RELEASE_STORE="$RUNNER_TEMP/release.p12"
+          trap 'rm -f "$ANDROID_RELEASE_STORE"' EXIT
+          umask 077
+          printf %s "${ANDROID_KEYSTORE:?}" | base64 -d > "$ANDROID_RELEASE_STORE"
+          unset ANDROID_KEYSTORE
+          flutter build apk --release --no-pub
+          apk="dist/KoolPlay-$TAG-android.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "$apk"
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$signer" verify --print-certs "$apk" | grep 'CN=KoolPlay'
+      - name: macOS 应用
+        if: matrix.platform == 'macos'
+        run: |
+          flutter build macos --release --no-pub
+          app=build/macos/Build/Products/Release/KoolPlay.app
+          test -x "$app/Contents/MacOS/KoolPlay"
+          ditto -c -k --keepParent "$app" "dist/KoolPlay-$TAG-macos.zip"
+      - name: iOS 未签名 IPA
+        if: matrix.platform == 'ios'
+        run: |
+          flutter build ios --release --no-codesign --no-pub
+          mkdir Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          test -x Payload/Runner.app/Runner
+          test -x Payload/Runner.app/PlugIns/KoolPlayWidget.appex/KoolPlayWidget
+          ditto -c -k --keepParent Payload "dist/KoolPlay-$TAG-ios-unsigned.ipa"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: 校验并发布
+    needs: build
+    if: github.ref_type == 'tag' || (github.ref == 'refs/heads/main' && inputs.publish)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: 发布四端包及 SHA256
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          cd dist
+          tag=$(basename KoolPlay-*-android.apk -android.apk)
+          tag=${tag#KoolPlay-}
+          for suffix in windows-x64.zip android.apk macos.zip ios-unsigned.ipa; do
+            unzip -tq "KoolPlay-$tag-$suffix"
+          done
+          sha256sum KoolPlay-* > SHA256SUMS.txt
+          gh release create "$tag" --target "$GITHUB_SHA" --title "KoolPlay $tag" --notes-file ../RELEASE.md --draft KoolPlay-* SHA256SUMS.txt
+          gh release edit "$tag" --draft=false --latest
