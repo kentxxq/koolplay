@@ -3,6 +3,8 @@ import 'dart:async';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:koolplay/library.dart';
+import 'package:koolplay/vault.dart';
+import 'package:koolplay/audio_files.dart';
 import 'package:koolplay/play_queue.dart';
 
 void main() {
@@ -72,7 +74,7 @@ void main() {
     final release = Completer<void>();
     int requests = 0;
     origin.listen((r) async {
-      if (r.uri.path == '/slow.mp3') {
+      if (r.uri.path == '/${hash('slow')}.mp3') {
         slow.complete();
         await release.future;
         await r.response.close();
@@ -82,12 +84,11 @@ void main() {
       r.response.write('abc');
       await r.response.close();
     });
-    final l = Library(
-      dir,
-      db,
-      Dav(root, 'fake_user', 'fake_password'),
-      (_) => got.complete(),
-    );
+    final v = Vault(db, dir, Dav(root, 'fake_user', 'fake_password'), () {});
+    for (final name in ['a', 'b', 'slow']) {
+      v.objects['$root$name.mp3'] = hash(name);
+    }
+    final l = AudioFiles(v, (_) => got.complete());
     await l.init();
     try {
       final first = Song('${root}a.mp3', bytes: 3),

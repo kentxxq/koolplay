@@ -1,7 +1,7 @@
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
+import 'dart:isolate';
+import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:drift/drift.dart';
@@ -36,6 +36,15 @@ String hash(String v) => sha256.convert(utf8.encode(v)).toString();
 
 class Song {
   final String url, version;
+  String get id => hash(url);
+  String get sourceId => Uri.parse(url).fragment;
+  String get original => Uri.parse(url).removeFragment().toString();
+  Song scoped(String source) {
+    final row = toJson();
+    row[0] = Uri.parse(url).replace(fragment: source).toString();
+    return Song.from(row);
+  }
+
   final bool folder;
   int bytes;
   String title, artist, album;
@@ -82,8 +91,8 @@ class Song {
           album: l[6],
           seconds: l[7],
         )
-        ..lyricUrl = l.length > 8 ? l[8] : null
-        ..lyricVersion = l.length > 9 ? l[9] : '';
+        ..lyricUrl = l[8]
+        ..lyricVersion = l[9];
 }
 
 class Dav {
@@ -108,7 +117,10 @@ class Dav {
   );
   String get id => hash('$root\n$user');
   Map<String, String> headers(String url) {
-    if (Uri.parse(url).origin != root.origin) {
+    final uri = Uri.parse(url);
+    if (uri.origin != root.origin ||
+        uri.userInfo.isNotEmpty ||
+        !uri.path.startsWith(root.path)) {
       throw const FormatException();
     }
     return {
@@ -117,6 +129,26 @@ class Dav {
             'Basic ${base64Encode(utf8.encode('$user:$password'))}',
       'Accept-Encoding': 'identity',
     };
+  }
+
+  Future<String> fetchLyric(String url) async {
+    final response = await client.get<ResponseBody>(
+      url,
+      options: Options(
+        headers: headers(url),
+        responseType: ResponseType.stream,
+      ),
+    );
+    final data = <int>[];
+    await for (final chunk in response.data!.stream) {
+      if (data.length + chunk.length > 524288) throw const FormatException();
+      data.addAll(chunk);
+    }
+    final text = decodeLyric(data);
+    if (text.trimLeft().startsWith('<') || text.trim().isEmpty) {
+      throw const FormatException();
+    }
+    return text;
   }
 
   Future<List<Song>> list(String path) async {
@@ -211,306 +243,20 @@ class Dav {
   }
 }
 
-(int, int)? rangeFor(String? range, int size) {
-  if (range == null) return (0, size);
-  final m = RegExp(r'^bytes=(\d*)-(\d*)$').firstMatch(range);
-  if (m == null) return null;
-  final a = int.tryParse(m[1]!), b = int.tryParse(m[2]!);
-  final start = a ?? max(0, size - (b ?? 0)),
-      end = a == null || b == null ? size : min(size, b + 1);
-  return start < end ? (start, end) : null;
-}
-
-// 每首歌只保留一个顺序下载任务。播放器可提前读取已落盘的字节。
-class Library {
-  final Directory dir;
-  final Store db;
-  final Dav dav;
-  final files = <String, Song>{};
-  final active = <String, CancelToken>{};
-  final routes = <String, Song>{};
-  final void Function(Song?) changed;
-  late final HttpServer server;
-  int limit = 5 * 1024 * 1024 * 1024;
-  String? current;
-  bool closed = false;
-  Library(this.dir, this.db, this.dav, this.changed);
-  String key(Song s) => hash('${dav.id}${s.url}');
-  File file(Song s) => File('${dir.path}/${key(s)}.${s.format.toLowerCase()}');
-  File lyricFile(Song s) => File('${dir.path}/${key(s)}.lyrics');
-  Future<String> fetchLyric(String url) async {
-    final response = await dav.client.get<ResponseBody>(
-      url,
-      options: Options(
-        headers: dav.headers(url),
-        responseType: ResponseType.stream,
-      ),
-    );
-    final data = <int>[];
-    await for (final chunk in response.data!.stream) {
-      if (data.length + chunk.length > 524288) throw const FormatException();
-      data.addAll(chunk);
-    }
-    final text = decodeLyric(data);
-    if (text.trimLeft().startsWith('<') || text.trim().isEmpty) {
-      throw const FormatException();
-    }
-    return text;
-  }
-
-  File cover(Song s) => File('${dir.path}/${key(s)}.jpg');
-  int used = 0;
-  Future<void> init() async {
-    limit = await db.read('limit') ?? limit;
-    for (final row in await db.read(dav.id) ?? []) {
-      final s = Song.from(row);
-      final f = file(s);
-      if (f.existsSync()) {
-        final length = f.lengthSync();
-        if (length == 0 || (s.bytes != 0 && length != s.bytes)) {
-          f.deleteSync();
-          continue;
-        }
-        used += length;
-        files[s.url] = s;
-      }
-    }
-    trim();
-    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    server.listen(serve);
-  }
-
-  void save() => unawaited(db.save(dav.id, files.values.toList()));
-  void remove(Song s) {
-    if (s.url == current) return;
-    if (files.containsKey(s.url) && file(s).existsSync()) {
-      used -= file(s).lengthSync();
-    }
-    for (final f in [file(s), cover(s), lyricFile(s)]) {
-      if (f.existsSync()) f.deleteSync();
-    }
-    files.remove(s.url);
-    save();
-  }
-
-  void trim() {
-    for (final s in files.values.toList()) {
-      if (used <= limit) break;
-      remove(s);
-    }
-  }
-
-  Song? _wanted;
-  String? _warming;
-
-  void preload(Song? song) {
-    _wanted = song;
-    if (_warming != null && _warming != current && _warming != song?.url) {
-      active[_warming]?.cancel();
-    }
-    if (_warming != null ||
-        closed ||
-        song == null ||
-        current == null ||
-        !files.containsKey(current) ||
-        song.url == current ||
-        active.containsKey(song.url) ||
-        song.bytes + files[current]!.bytes > limit) {
-      return;
-    }
-    final old = files[song.url];
-    if (old != null) {
-      if ((song.version.isEmpty || old.version == song.version) &&
-          (song.bytes == 0 || old.bytes == song.bytes) &&
-          file(song).existsSync()) {
-        return;
-      }
-      remove(old);
-    }
-    final token = CancelToken();
-    _warming = song.url;
-    active[song.url] = token;
-    unawaited(
-      download(song, token).whenComplete(() {
-        _warming = null;
-        if (_wanted?.url != song.url || token.isCancelled) preload(_wanted);
-      }),
-    );
-  }
-
-  void stopPreload() {
-    _wanted = null;
-    if (_warming != current) active[_warming]?.cancel();
-  }
-
-  String open(Song s) {
-    _wanted = null;
-    if (_warming != s.url && _warming != current) active[_warming]?.cancel();
-    current = null;
-    final old = files[s.url];
-    if (old != null) {
-      if ((s.version.isEmpty || old.version == s.version) &&
-          (s.bytes == 0 || old.bytes == s.bytes) &&
-          file(s).existsSync()) {
-        files.remove(s.url);
-        files[s.url] = old;
-        save();
-        current = s.url;
-        return file(s).absolute.uri.toString();
-      }
-      remove(s);
-    }
-    current = s.url;
-    final id = hash('${key(s)}${Random.secure().nextInt(1 << 32)}');
-    routes
-      ..clear()
-      ..[id] = s;
-    return 'http://127.0.0.1:${server.port}/$id.${s.format.toLowerCase()}';
-  }
-
-  Future<void> download(Song s, CancelToken token) async {
-    final dest = file(s), part = File('${dest.path}.part');
+Future<(Song, String?)> metadata(Song s, String path, String art) async {
+  return Isolate.run(() {
+    String? embedded;
     try {
-      final res = await dav.client.get<ResponseBody>(
-        s.url,
-        cancelToken: token,
-        options: Options(
-          headers: dav.headers(s.url),
-          responseType: ResponseType.stream,
-        ),
-      );
-      if (res.statusCode != 200) throw const FormatException();
-      final expected =
-          int.tryParse(res.headers.value('content-length') ?? '') ?? s.bytes;
-      if (s.bytes == 0 && expected > 0) {
-        s.bytes = expected;
+      final m = readMetadata(File(path), getImage: true);
+      embedded = m.lyrics;
+      s.title = m.title ?? '';
+      s.artist = m.artist ?? '';
+      s.album = m.album ?? '';
+      s.seconds = m.duration?.inSeconds ?? 0;
+      if (m.pictures.isNotEmpty) {
+        File(art).writeAsBytesSync(m.pictures.first.bytes);
       }
-      await res.data!.stream.cast<List<int>>().pipe(part.openWrite());
-      final length = await part.length();
-      if (closed ||
-          length == 0 ||
-          (expected > 0 && length != expected) ||
-          (s.bytes > 0 && length != s.bytes)) {
-        throw const FormatException();
-      }
-      s.bytes = length;
-      if (token.isCancelled ||
-          (_warming == s.url && current != s.url && _wanted?.url != s.url)) {
-        throw const FormatException();
-      }
-      part.renameSync(dest.path);
-      used += length;
-      files[s.url] = s;
-      trim();
-      save();
-      if (files.containsKey(s.url)) changed(s);
-    } catch (_) {
-      if (part.existsSync()) part.deleteSync();
-    } finally {
-      active.remove(s.url);
-    }
-  }
-
-  Future<void> serve(HttpRequest req) async {
-    final out = req.response;
-    try {
-      final s = routes[req.uri.pathSegments.firstOrNull?.split('.').first];
-      if (s == null || !['HEAD', 'GET'].contains(req.method)) {
-        out.statusCode = 404;
-        return;
-      }
-      final dest = file(s), part = File('${dest.path}.part');
-      while (active[s.url]?.isCancelled == true && !closed) {
-        await Future.delayed(const Duration(milliseconds: 15));
-      }
-      if (closed) return;
-      if (!files.containsKey(s.url) && !active.containsKey(s.url)) {
-        final token = CancelToken();
-        active[s.url] = token;
-        unawaited(download(s, token));
-      }
-      if (s.bytes == 0) {
-        while (s.bytes == 0 && active.containsKey(s.url)) {
-          await Future.delayed(const Duration(milliseconds: 30));
-        }
-      }
-      final size = s.bytes > 0 ? s.bytes : dest.lengthSync();
-      final range = req.headers.value('range'), span = rangeFor(range, size);
-      out.headers.set('Accept-Ranges', 'bytes');
-      if (span == null) {
-        out.statusCode = 416;
-        out.headers.set('Content-Range', 'bytes */$size');
-        return;
-      }
-      final (start, end) = span;
-      if (range != null) {
-        out.statusCode = 206;
-        out.headers.set('Content-Range', 'bytes $start-${end - 1}/$size');
-      }
-      out.headers.set(
-        'Content-Type',
-        'audio/${s.format == 'MP3' ? 'mpeg' : s.format.toLowerCase()}',
-      );
-      out.contentLength = end - start;
-      if (req.method == 'HEAD') return;
-      var pos = start;
-      bool attempted = false;
-      while (pos < end && !closed) {
-        final source = dest.existsSync() ? dest : part;
-        final available = source.existsSync() ? source.lengthSync() : 0;
-        if (!attempted &&
-            pos > available + 262144 &&
-            active.containsKey(s.url)) {
-          attempted = true;
-          final r = await dav.client.get<ResponseBody>(
-            s.url,
-            options: Options(
-              headers: {
-                ...dav.headers(s.url),
-                'Range': 'bytes=$pos-${end - 1}',
-              },
-              responseType: ResponseType.stream,
-            ),
-          );
-          if (r.statusCode == 206 &&
-              r.headers.value('content-range')?.startsWith('bytes $pos-') ==
-                  true) {
-            await out.addStream(r.data!.stream);
-            return;
-          }
-          await r.data!.stream.listen(null).cancel();
-        }
-        if (available <= pos) {
-          if (!active.containsKey(s.url)) throw const FormatException();
-          await Future.delayed(const Duration(milliseconds: 35));
-          continue;
-        }
-        final next = min(available, end);
-        try {
-          await out.addStream(source.openRead(pos, next));
-        } on FileSystemException {
-          if (source == part && dest.existsSync()) continue;
-          rethrow;
-        }
-        pos = next;
-      }
-    } catch (_) {
-      try {
-        out.statusCode = 502;
-      } catch (_) {}
-    } finally {
-      try {
-        await out.close();
-      } catch (_) {}
-    }
-  }
-
-  Future<void> close() async {
-    closed = true;
-    for (final token in active.values) {
-      token.cancel();
-    }
-    await server.close(force: true);
-    dav.client.close(force: true);
-  }
+    } catch (_) {}
+    return (s, embedded);
+  });
 }

@@ -3,6 +3,8 @@ import 'dart:io';
 import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:koolplay/library.dart';
+import 'package:koolplay/vault.dart';
+import 'package:koolplay/audio_files.dart';
 
 void main() {
   test('WebDAV 限定同源目录且只显示音频和文件夹', () {
@@ -53,8 +55,12 @@ void main() {
       r.response.write('0123456789');
       await r.response.close();
     });
-    Library make() =>
-        Library(dir, db, Dav(root, 'fake_user', 'fake_password'), (_) {});
+    AudioFiles make() {
+      final v = Vault(db, dir, Dav(root, 'fake_user', 'fake_password'), () {});
+      v.objects['${root}a.mp3'] = hash('a');
+      return AudioFiles(v, (_) {});
+    }
+
     final l = make();
     await l.init();
     final s = Song('${root}a.mp3', bytes: 10, version: 'v1');
@@ -85,8 +91,14 @@ void main() {
     )..createSync()).createTempSync('tmpfile-AI-test');
     final db = Store(File('${dir.path}/db'));
     await db.setup();
-    Library make() =>
-        Library(dir, db, Dav('https://example.org', '', ''), (_) {});
+    AudioFiles make() {
+      final v = Vault(db, dir, Dav('https://example.org', '', ''), () {});
+      for (int i = 0; i < 3; i++) {
+        v.objects['https://example.org/$i.flac'] = hash('$i');
+      }
+      return AudioFiles(v, (_) {});
+    }
+
     final first = make();
     final songs = [
       for (int i = 0; i < 3; i++) Song('https://example.org/$i.flac', bytes: 3),
@@ -130,7 +142,9 @@ void main() {
       r.response.add(List.filled(32768, 43));
       await r.response.close();
     });
-    final l = Library(dir, db, Dav(root, '', ''), (_) {});
+    final v = Vault(db, dir, Dav(root, '', ''), () {});
+    v.objects['${root}a.mp3'] = hash('a');
+    final l = AudioFiles(v, (_) {});
     await l.init();
     final s = Song('${root}a.mp3');
     final client = HttpClient();

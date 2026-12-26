@@ -1,0 +1,24 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="KoolPlay" Manufacturer="kentxxq" Version="$(var.Version)"
+           UpgradeCode="1942090D-47F6-45DD-B572-F38D23C9EDF4" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of KoolPlay is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="KoolPlay.ico" SourceFile="windows\runner\resources\app_icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="KoolPlay.ico" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="KoolPlay" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <Feature Id="KoolPlay">
+      <Component Directory="INSTALLFOLDER">
+        <File Source="$(var.ReleaseDir)\KoolPlay.exe" KeyPath="yes">
+          <Shortcut Id="KoolPlayMenu" Directory="ProgramMenuFolder" Name="KoolPlay"
+                    WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="KoolPlay.ico" />
+        </File>
+      </Component>
+      <Files Directory="INSTALLFOLDER" Include="$(var.ReleaseDir)\**">
+        <Exclude Files="$(var.ReleaseDir)\KoolPlay.exe" />
+      </Files>
+    </Feature>
+  </Package>
+</Wix>

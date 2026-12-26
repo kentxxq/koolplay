@@ -1,6 +1,3 @@
-import 'dart:async';
-import 'dart:convert';
-import 'package:drift/drift.dart' show Variable;
 import 'library.dart';
 
 enum MixSort {
@@ -18,7 +15,6 @@ class Mix {
   String name;
   final List<String> urls;
   Mix(this.name, this.urls);
-  List<Object> toJson() => [name, urls];
 }
 
 class Listen {
@@ -27,62 +23,71 @@ class Listen {
   Listen(this.at, this.count);
 }
 
-/// 每个 WebDAV 根目录和用户有独立的收藏、歌单及播放记录。
 class MyMusic {
-  final Store db;
-  final String account;
+  MyMusic(this.changed);
   final void Function() changed;
-  final void Function() failed;
-  MyMusic(this.db, this.account, this.changed, this.failed);
   final favorites = <String>{};
   final mixes = <Mix>[];
   final history = <String, Listen>{};
   final _songs = <String, Song>{};
-  String get _key => 'personal:$account';
-  Future<void> _pending = Future.value();
-  Future<void> flush() => _pending;
-  void _write(Future<void> Function() write) {
-    _pending = _pending.then((_) => write()).catchError((Object _) {
-      failed();
+  Set<String> get references => {
+    ...favorites,
+    for (final m in mixes) ...m.urls,
+  };
+  Map<String, dynamic> snapshot() => {
+    'favorites': favorites.toList(),
+    'mixes': [
+      for (final m in mixes) [m.name, List.of(m.urls)],
+    ],
+    'songs': [for (final s in _songs.values) s.toJson()],
+    'history': {
+      for (final e in history.entries)
+        e.key: [e.value.at.millisecondsSinceEpoch, e.value.count],
+    },
+  };
+  void restore(Map data) {
+    _songs.clear();
+    favorites.clear();
+    mixes.clear();
+    history.clear();
+    for (final row in data['songs']) {
+      final song = Song.from(row);
+      _songs[song.url] = song;
+    }
+    favorites.addAll(List<String>.from(data['favorites']));
+    for (final row in data['mixes']) {
+      mixes.add(Mix(row[0], List<String>.from(row[1])));
+    }
+    (data['history'] as Map).forEach((k, v) {
+      history[k] = Listen(DateTime.fromMillisecondsSinceEpoch(v[0]), v[1]);
     });
+    if (!references.every(_songs.containsKey)) throw const FormatException();
   }
 
-  Future<void> init() async {
-    await db.customStatement(
-      '''CREATE TABLE IF NOT EXISTS play_history(
-      account TEXT NOT NULL, url TEXT NOT NULL, track TEXT NOT NULL,
-      played_at INTEGER NOT NULL, plays INTEGER NOT NULL, PRIMARY KEY(account,url))''',
-    );
-    final state = await db.read(_key);
-    if (state is Map) {
-      for (final row in (state['songs'] as List? ?? const [])) {
-        final song = Song.from(row);
-        _songs[song.url] = song;
-      }
-      favorites.addAll(
-        List<String>.from(state['favorites'] as List? ?? const []),
-      );
-      for (final row in (state['mixes'] as List? ?? const [])) {
-        mixes.add(Mix(row[0], List<String>.from(row[1])));
+  void merge(MyMusic other) {
+    for (final e in other._songs.entries) {
+      _songs.putIfAbsent(e.key, () => e.value);
+    }
+    favorites.addAll(other.favorites);
+    for (final incoming in other.mixes) {
+      final existing = mixes
+          .where((m) => m.name.toLowerCase() == incoming.name.toLowerCase())
+          .firstOrNull;
+      if (existing == null) {
+        mixes.add(Mix(incoming.name, List.of(incoming.urls)));
+      } else {
+        final seen = existing.urls.toSet();
+        existing.urls.addAll(incoming.urls.where(seen.add));
       }
     }
-    final rows = await db
-        .customSelect(
-          'SELECT * FROM play_history WHERE account=? ORDER BY played_at ASC',
-          variables: [Variable(account)],
-        )
-        .get();
-    for (final row in rows) {
-      final song = Song.from(jsonDecode(row.read<String>('track')));
-      _songs[song.url] = _merge(_songs[song.url], song);
-      history[song.url] = Listen(
-        DateTime.fromMillisecondsSinceEpoch(row.read<int>('played_at')),
-        row.read<int>('plays'),
-      );
-    }
-    favorites.removeWhere((url) => !_songs.containsKey(url));
-    for (final m in mixes) {
-      m.urls.removeWhere((url) => !_songs.containsKey(url));
+    for (final e in other.history.entries) {
+      final prev = history[e.key], next = e.value;
+      history[e.key] = prev == null
+          ? next
+          : Listen(
+              prev.at.isAfter(next.at) ? prev.at : next.at,
+              prev.count > next.count ? prev.count : next.count,
+            );
     }
   }
 
@@ -124,36 +129,10 @@ class MyMusic {
     for (final url in urls) ?_songs[url],
   ];
   List<Song> get liked => tracks(favorites.toList().reversed);
-  List<Song> recent({bool byCount = false}) {
-    final rows = tracks(history.keys.toList().reversed);
-    if (byCount) {
-      rows.sort((a, b) {
-        final x = history[a.url]!, y = history[b.url]!;
-        return y.count == x.count
-            ? y.at.compareTo(x.at)
-            : y.count.compareTo(x.count);
-      });
-    }
-    return rows;
-  }
-
-  bool _saved(String url) =>
-      favorites.contains(url) || mixes.any((m) => m.urls.contains(url));
-  void _save() {
-    final urls = {...favorites, for (final m in mixes) ...m.urls};
+  void _notify() {
+    final keep = references;
     _songs.removeWhere(
-      (url, _) => !history.containsKey(url) && !urls.contains(url),
-    );
-    final snapshot = jsonEncode({
-      'favorites': favorites.toList(),
-      'mixes': mixes,
-      'songs': tracks(urls),
-    });
-    _write(
-      () => db.customStatement('INSERT OR REPLACE INTO state VALUES (?,?)', [
-        _key,
-        snapshot,
-      ]),
+      (url, _) => !history.containsKey(url) && !keep.contains(url),
     );
     changed();
   }
@@ -168,7 +147,7 @@ class MyMusic {
         if (favorites.remove(song.url)) count++;
       }
     }
-    _save();
+    _notify();
     return count;
   }
 
@@ -194,7 +173,7 @@ class MyMusic {
   void rename(Mix m, String name) {
     if (validate(name, m) != null) throw ArgumentError(name);
     m.name = name.trim();
-    _save();
+    _notify();
   }
 
   int add(Mix m, Iterable<Song> songs) {
@@ -206,12 +185,12 @@ class MyMusic {
       if (!seen.add(song.url)) continue;
       m.urls.add(song.url);
     }
-    _save();
+    _notify();
     return m.urls.length - before;
   }
 
   void remove(Mix m, String url) {
-    if (m.urls.remove(url)) _save();
+    if (m.urls.remove(url)) _notify();
   }
 
   int removeMany(Mix m, Iterable<String> urls) {
@@ -219,12 +198,12 @@ class MyMusic {
     final before = m.urls.length;
     m.urls.removeWhere(targets.contains);
     final removed = before - m.urls.length;
-    if (removed > 0) _save();
+    if (removed > 0) _notify();
     return removed;
   }
 
   void delete(Mix m) {
-    if (mixes.remove(m)) _save();
+    if (mixes.remove(m)) _notify();
   }
 
   void sortMix(Mix m, MixSort by) {
@@ -250,7 +229,7 @@ class MyMusic {
         return cmp != 0 ? cmp : positions[a]!.compareTo(positions[b]!);
       });
     }
-    _save();
+    _notify();
   }
 
   void reorder(Mix m, int from, int to) {
@@ -263,7 +242,7 @@ class MyMusic {
     }
     final url = m.urls.removeAt(from);
     m.urls.insert(to, url);
-    _save();
+    _notify();
   }
 
   void record(Song song, {DateTime? now}) {
@@ -271,114 +250,17 @@ class MyMusic {
     final at = now ?? DateTime.now();
     final plays = (history.remove(url)?.count ?? 0) + 1;
     history[url] = Listen(at, plays);
-    final merged = _store(song);
-    final json = jsonEncode(merged);
-    _write(
-      () => db.customStatement(
-        'INSERT OR REPLACE INTO play_history VALUES(?,?,?,?,?)',
-        [account, url, json, at.millisecondsSinceEpoch, plays],
-      ),
-    );
-    if (_saved(url)) {
-      _save();
-    } else {
-      changed();
-    }
+    _store(song);
+    changed();
   }
 
   void updateTags(Song song) {
     if (!_songs.containsKey(song.url)) return;
-    final merged = _store(song);
-    if (history.containsKey(song.url)) {
-      final json = jsonEncode(merged);
-      _write(
-        () => db.customStatement(
-          'UPDATE play_history SET track=? WHERE account=? AND url=?',
-          [json, account, song.url],
-        ),
-      );
-    }
-    if (_saved(song.url)) {
-      _save();
-    } else {
-      changed();
-    }
-  }
-
-  /// 浏览 WebDAV 目录后批量同步个人库中已存在歌曲的最新歌词和版本信息。
-  void syncRemote(Iterable<Song> songs) {
-    var savedDirty = false;
-    var anyChanged = false;
-    for (final song in songs) {
-      if (song.folder || !_songs.containsKey(song.url)) continue;
-      final prev = _songs[song.url]!;
-      final next = _merge(prev, song);
-      // 保留远端最新的 lyricUrl（即使远端移除了歌词文件）
-      next.lyricUrl = song.lyricUrl;
-      next.lyricVersion = song.lyricVersion;
-      if (jsonEncode(prev) == jsonEncode(next)) continue;
-      _songs[song.url] = next;
-      anyChanged = true;
-      if (history.containsKey(song.url)) {
-        final json = jsonEncode(next);
-        _write(
-          () => db.customStatement(
-            'UPDATE play_history SET track=? WHERE account=? AND url=?',
-            [json, account, song.url],
-          ),
-        );
-      }
-      if (_saved(song.url)) savedDirty = true;
-    }
-    if (savedDirty) {
-      _save();
-    } else if (anyChanged) {
-      changed();
-    }
-  }
-
-  void forget([String? url]) {
-    if (url == null) {
-      history.clear();
-      _write(
-        () => db.customStatement('DELETE FROM play_history WHERE account=?', [
-          account,
-        ]),
-      );
-    } else {
-      history.remove(url);
-      _write(
-        () => db.customStatement(
-          'DELETE FROM play_history WHERE account=? AND url=?',
-          [account, url],
-        ),
-      );
-    }
-    _songs.removeWhere((k, _) => !history.containsKey(k) && !_saved(k));
+    _store(song);
     changed();
-  }
-
-  int forgetMany(Iterable<String> urls) {
-    final removed = <String>[];
-    for (final url in urls.toSet()) {
-      if (history.remove(url) != null) removed.add(url);
-    }
-    if (removed.isEmpty) return 0;
-    for (final url in removed) {
-      _write(
-        () => db.customStatement(
-          'DELETE FROM play_history WHERE account=? AND url=?',
-          [account, url],
-        ),
-      );
-    }
-    _songs.removeWhere((k, _) => !history.containsKey(k) && !_saved(k));
-    changed();
-    return removed.length;
   }
 }
 
-/// 以一次打开音频为单位，只有播放进度实际前进才记录。
 class PlayCounter {
   int? generation;
   bool observe(int id, Duration position, {required bool playing}) {

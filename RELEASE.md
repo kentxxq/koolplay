@@ -1,9 +1,10 @@
-KoolPlay 0.0.2 补丁版本。包含 v0.01 的全部功能：WebDAV 音乐库、自动缓存、沉浸式歌词、收藏、歌单、播放历史、队列编辑、洗牌和下一首预加载。
+KoolPlay 支持多个只读 WebDAV 音乐源、本地与云端音乐库、歌单和沉浸式歌词。
 
-- Windows x64 请解压完整 ZIP 后运行 KoolPlay.exe。
+- Windows x64 运行 MSI，按提示授权安装，从开始菜单打开 KoolPlay。安装包未签名。
 - Android 请安装已签名的 APK。
-- macOS 提供未公证的应用压缩包。
+- macOS 打开 DMG，将 KoolPlay 拖入 Applications，完成后推出磁盘映像。应用未使用 Developer ID 签名或公证。
 - iOS 提供未签名的 IPA。需自行签名才能安装，小组件及 CarPlay 还需要相应的 App Group 和权限。
 
-本次仅更新版本号与发布说明，功能与 v0.01 一致。
-发布标签为 v0.0.2，应用内部版本为 0.0.2，构建号为 2。
+四个安装包的 SHA256 校验值见 SHA256SUMS.txt。
+
+发布标签为 v0.1.0，应用内部版本为 0.1.0，构建号为 3。

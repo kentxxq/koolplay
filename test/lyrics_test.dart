@@ -34,7 +34,7 @@ void main() {
     expect(v.indexAt(10000), -1);
     expect(Lyrics.parse('[ar:x]').lines, isEmpty);
   });
-  test('WebDAV 歌词按文件名配对，同名 LRC 优先并兼容旧队列', () {
+  test('WebDAV 歌词按文件名配对，同名 LRC 优先', () {
     final v = Dav.parse(
       'https://example.org/dir/',
       '''<multistatus xmlns="DAV:">
@@ -46,7 +46,6 @@ void main() {
     );
     expect(v.single.lyricUrl, 'https://example.org/dir/a%20b.LRC');
     expect(Song.from(v.single.toJson()).lyricVersion, 'v2');
-    expect(Song.from(v.single.toJson().take(8).toList()).lyricUrl, isNull);
   });
   testWidgets('播放跟随、手动浏览后继续跟随、点击跳转及切歌', (tester) async {
     final doc = Lyrics.parse(

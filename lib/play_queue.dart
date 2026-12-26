@@ -9,28 +9,22 @@ class PlayQueue {
   List<String> get _urls => items.map((s) => s.url).toList();
 
   List snapshot(int millis) => [
-    items,
+    [for (final s in items) s.toJson()],
     index,
     millis,
     mode,
-    _normal,
-    _previous,
-    _next,
+    List.of(_normal),
+    _previous?.toList(),
+    _next?.toList(),
   ];
 
   void restore(List? data) {
     items = [for (final row in data?[0] ?? []) Song.from(row)];
     index = data?[1] ?? 0;
     mode = data?[3] ?? 0;
-    _normal = data != null && data.length > 4
-        ? List<String>.from(data[4])
-        : _urls;
-    _previous = data != null && data.length > 5 && data[5] != null
-        ? List<String>.from(data[5])
-        : null;
-    _next = data != null && data.length > 6 && data[6] != null
-        ? List<String>.from(data[6])
-        : null;
+    _normal = List<String>.from(data?[4] ?? []);
+    _previous = data?[5] == null ? null : List<String>.from(data![5]);
+    _next = data?[6] == null ? null : List<String>.from(data![6]);
   }
 
   void _order(List<String> urls) {

@@ -50,6 +50,7 @@ jobs:
           if [ "$version" = 0.0.1 ]; then tag=v0.01; fi
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "$GITHUB_REF_NAME" = "$tag"; fi
           echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
           mkdir dist
           flutter pub get --enforce-lockfile
       - name: 静态检查和自动化测试
@@ -58,16 +59,48 @@ jobs:
           flutter analyze --no-pub
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           flutter test --no-pub
-      - name: Windows 便携包
+      - name: Windows x64 MSI
         if: matrix.platform == 'windows'
         run: |
           flutter build windows --release --no-pub
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $dir = 'build/windows/x64/runner/Release'
-          foreach ($file in 'KoolPlay.exe','smtc_windows.dll','libmpv-2.dll','data/app.so') {
+          $dir = (Resolve-Path 'build/windows/x64/runner/Release').Path
+          foreach ($file in 'KoolPlay.exe','flutter_windows.dll','smtc_windows.dll','libmpv-2.dll','data/app.so') {
             if (!(Test-Path "$dir/$file")) { throw "缺少 $file" }
           }
-          Compress-Archive -Path "$dir/*" -DestinationPath "dist/KoolPlay-$env:TAG-windows-x64.zip"
+          dotnet tool install wix --version 5.0.2 --tool-path "$env:RUNNER_TEMP/wix"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP/wix/wix.exe" build windows/installer.wxs -arch x64 -wx `
+            -d "Version=$env:APP_VERSION" -d "ReleaseDir=$dir" -pdbtype none `
+            -o "dist/KoolPlay-$env:TAG-windows-x64.msi"
+      - name: 验证 MSI 安装、文件、快捷方式和卸载
+        if: matrix.platform == 'windows'
+        run: |
+          $msi = (Resolve-Path "dist/KoolPlay-$env:TAG-windows-x64.msi").Path
+          $source = (Resolve-Path 'build/windows/x64/runner/Release').Path
+          $target = Join-Path $env:ProgramFiles 'KoolPlay'
+          $shortcut = Join-Path ([Environment]::GetFolderPath('CommonPrograms')) 'KoolPlay.lnk'
+          function Invoke-KoolPlayMsi([string]$operation) {
+            $process = Start-Process msiexec.exe -WindowStyle Hidden -Wait -PassThru `
+              -ArgumentList "$operation `"$msi`" /qn /norestart"
+            if ($process.ExitCode -ne 0) { throw "msiexec $operation 失败，退出码 $($process.ExitCode)" }
+          }
+          Invoke-KoolPlayMsi /i
+          try {
+            if (!(Test-Path -LiteralPath $shortcut)) { throw '缺少开始菜单快捷方式' }
+            foreach ($file in Get-ChildItem -LiteralPath $source -Recurse -File) {
+              $relative = [IO.Path]::GetRelativePath($source, $file.FullName)
+              $installed = Join-Path $target $relative
+              if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $installed).Hash) {
+                throw "安装文件不匹配 $relative"
+              }
+            }
+          } finally {
+            Invoke-KoolPlayMsi /x
+          }
+          if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $shortcut)) {
+            throw '卸载后仍有安装文件或快捷方式'
+          }
       - name: Android 签名 APK
         if: matrix.platform == 'android'
         env:
@@ -85,13 +118,27 @@ jobs:
           cp build/app/outputs/flutter-apk/app-release.apk "$apk"
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
           "$signer" verify --print-certs "$apk" | grep 'CN=KoolPlay'
-      - name: macOS 应用
+      - name: macOS DMG
         if: matrix.platform == 'macos'
         run: |
+          set -euo pipefail
           flutter build macos --release --no-pub
           app=build/macos/Build/Products/Release/KoolPlay.app
           test -x "$app/Contents/MacOS/KoolPlay"
-          ditto -c -k --keepParent "$app" "dist/KoolPlay-$TAG-macos.zip"
+          dmg="dist/KoolPlay-$TAG-macos.dmg"
+          mkdir -p debug
+          work=$(mktemp -d "$PWD/debug/tmpfile-AI-dmg.XXXXXXXX")
+          mkdir "$work/image" "$work/mount"
+          ditto "$app" "$work/image/KoolPlay.app"
+          ln -s /Applications "$work/image/Applications"
+          hdiutil create -volname KoolPlay -srcfolder "$work/image" -format UDZO -fs HFS+ "$dmg"
+          hdiutil verify "$dmg"
+          hdiutil attach -readonly -nobrowse -mountpoint "$work/mount" "$dmg"
+          trap 'hdiutil detach "$work/mount"' EXIT
+          test -x "$work/mount/KoolPlay.app/Contents/MacOS/KoolPlay"
+          test "$(readlink "$work/mount/Applications")" = /Applications
+          hdiutil detach "$work/mount"
+          trap - EXIT
       - name: iOS 未签名 IPA
         if: matrix.platform == 'ios'
         run: |
@@ -100,7 +147,9 @@ jobs:
           cp -R build/ios/iphoneos/Runner.app Payload/
           test -x Payload/Runner.app/Runner
           test -x Payload/Runner.app/PlugIns/KoolPlayWidget.appex/KoolPlayWidget
-          ditto -c -k --keepParent Payload "dist/KoolPlay-$TAG-ios-unsigned.ipa"
+          ipa="dist/KoolPlay-$TAG-ios-unsigned.ipa"
+          ditto -c -k --keepParent Payload "$ipa"
+          unzip -tq "$ipa" Payload/Runner.app/Runner Payload/Runner.app/PlugIns/KoolPlayWidget.appex/KoolPlayWidget
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.platform }}
@@ -132,9 +181,14 @@ jobs:
           cd dist
           tag=$(basename KoolPlay-*-android.apk -android.apk)
           tag=${tag#KoolPlay-}
-          for suffix in windows-x64.zip android.apk macos.zip ios-unsigned.ipa; do
-            unzip -tq "KoolPlay-$tag-$suffix"
+          packages=()
+          for suffix in windows-x64.msi android.apk macos.dmg ios-unsigned.ipa; do
+            package="KoolPlay-$tag-$suffix"
+            test -s "$package"
+            packages+=("$package")
           done
-          sha256sum KoolPlay-* > SHA256SUMS.txt
-          gh release create "$tag" --target "$GITHUB_SHA" --title "KoolPlay $tag" --notes-file ../RELEASE.md --draft KoolPlay-* SHA256SUMS.txt
+          unzip -tq "KoolPlay-$tag-android.apk"
+          unzip -tq "KoolPlay-$tag-ios-unsigned.ipa"
+          sha256sum "${packages[@]}" > SHA256SUMS.txt
+          gh release create "$tag" --target "$GITHUB_SHA" --title "KoolPlay $tag" --notes-file ../RELEASE.md --draft "${packages[@]}" SHA256SUMS.txt
           gh release edit "$tag" --draft=false --latest

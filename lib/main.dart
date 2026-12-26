@@ -7,9 +7,13 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'library.dart';
 import 'playback.dart';
+import 'vault.dart';
 import 'lyric_view.dart';
 import 'my_music.dart';
 part 'personal_view.dart';
+part 'settings_view.dart';
+part 'track_view.dart';
+part 'player_view.dart';
 
 final playback = Provider<Playback>((ref) => Playback());
 Future<void> main() async {
@@ -23,12 +27,17 @@ Future<void> main() async {
 }
 
 const green = Color(0xff087d68);
-const pages = ['音乐', '我的', '设置'];
-const icons = [
-  Icons.library_music_outlined,
-  Icons.person_outline_rounded,
-  Icons.tune_rounded,
-];
+
+enum HomeTab {
+  music('音乐', Icons.library_music_outlined),
+  search('搜索', Icons.search_rounded),
+  settings('设置', Icons.tune_rounded);
+
+  const HomeTab(this.label, this.icon);
+  final String label;
+  final IconData icon;
+}
+
 const modes = [
   Icons.repeat_rounded,
   Icons.repeat_one_rounded,
@@ -89,12 +98,13 @@ class Home extends ConsumerStatefulWidget {
 
 class HomeState extends ConsumerState<Home> {
   late final Playback p = ref.read(playback);
-  late final address = TextEditingController(text: p.lib?.dav.root.toString());
-  late final user = TextEditingController(text: p.lib?.dav.user);
-  late final password = TextEditingController(text: p.lib?.dav.password);
-  int page = 0, revision = 0, section = 0;
+  final search = TextEditingController();
+  HomeTab page = HomeTab.music;
+  int revision = 0;
+  bool showLyrics = true;
+  String? artKey;
+  bool likedOpen = false;
   Mix? opened;
-  bool popular = false;
   final selection = <String>{};
   bool selecting = false;
   void stopSelecting() {
@@ -102,7 +112,6 @@ class HomeState extends ConsumerState<Home> {
     selection.clear();
   }
 
-  bool offline = false;
   bool busy = false, full = false, queue = false, wide = false;
   String? error;
   List<Song> items = [], crumbs = [];
@@ -115,24 +124,24 @@ class HomeState extends ConsumerState<Home> {
     lifecycle = AppLifecycleListener(
       onExitRequested: () async {
         p.persist();
+        await p.flush();
         await p.player.stop();
         await p.lib?.close();
-        await p.personal?.flush();
         await p.db.close();
         return AppExitResponse.exit;
       },
-      onPause: p.persist,
+      onPause: () {
+        p.persist();
+        unawaited(p.flush());
+      },
     );
-    if (p.lib != null) load();
   }
 
   @override
   void dispose() {
     queueScroll.dispose();
     lifecycle.dispose();
-    address.dispose();
-    user.dispose();
-    password.dispose();
+    search.dispose();
     super.dispose();
   }
 
@@ -144,7 +153,7 @@ class HomeState extends ConsumerState<Home> {
     final n = ++revision;
     busy = true;
     error = null;
-    offline = false;
+
     items = [];
     update();
     try {
@@ -152,12 +161,7 @@ class HomeState extends ConsumerState<Home> {
       if (n == revision) items = rows;
     } catch (_) {
       if (n == revision) {
-        if (p.lib?.files.isNotEmpty == true) {
-          crumbs.clear();
-          offline = true;
-        } else {
-          error = '无法连接音乐库，暂无可离线播放的歌曲';
-        }
+        error = '无法连接音乐源，请重试';
       }
     }
     if (n == revision) {
@@ -166,37 +170,20 @@ class HomeState extends ConsumerState<Home> {
     }
   }
 
-  Future<void> connect() async {
-    busy = true;
-    error = null;
-    update();
-    try {
-      final dav = Dav(address.text.trim(), user.text, password.text);
-      final rows = await dav.list(dav.root.toString());
-      await p.connect(dav);
-      offline = false;
-      items = rows;
-      crumbs.clear();
-      opened = null;
-      stopSelecting();
-      page = 0;
-    } catch (_) {
-      error = '连接失败，请检查地址、账号和密码';
-    }
-    busy = false;
-    update();
-  }
-
-  void go(int i) {
+  void go(HomeTab tab) {
+    FocusManager.instance.primaryFocus?.unfocus();
     revision++;
     busy = false;
     stopSelecting();
     opened = null;
-    page = i;
+    page = tab;
     queue = false;
     full = false;
     error = null;
-    if (i == 0 && p.lib != null) load();
+    likedOpen = false;
+    crumbs.clear();
+    search.clear();
+    items = [];
     update();
   }
 
@@ -326,15 +313,15 @@ class HomeState extends ConsumerState<Home> {
     ),
     child: Icon(Icons.graphic_eq_rounded, color: c.onPrimary),
   );
-  Widget nav(int i) => Padding(
+  Widget nav(HomeTab tab) => Padding(
     padding: const EdgeInsets.symmetric(vertical: 3, horizontal: 14),
     child: ListTile(
-      selected: i == page && !full,
+      selected: tab == page && !full,
       selectedTileColor: c.primary.withValues(alpha: .11),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-      leading: Icon(icons[i]),
-      title: text(pages[i], 15, true),
-      onTap: () => go(i),
+      leading: Icon(tab.icon),
+      title: text(tab.label, 15, true),
+      onTap: () => go(tab),
     ),
   );
   Widget side() => Material(
@@ -348,10 +335,10 @@ class HomeState extends ConsumerState<Home> {
             padding: const EdgeInsets.fromLTRB(26, 32, 0, 42),
             child: brand(),
           ),
-          nav(0),
-          nav(1),
+          nav(HomeTab.music),
+          nav(HomeTab.search),
           const Spacer(),
-          nav(2),
+          nav(HomeTab.settings),
           const SizedBox(height: 20),
         ],
       ),
@@ -360,11 +347,16 @@ class HomeState extends ConsumerState<Home> {
   @override
   Widget build(BuildContext context) {
     c = Theme.of(context).colorScheme;
-    wide = MediaQuery.sizeOf(context).width >= 820;
+    final size = MediaQuery.sizeOf(context);
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    wide =
+        size.width - MediaQuery.paddingOf(context).horizontal >= 820 &&
+        size.height >= 500;
+    final short = size.height - keyboard < 450;
     return CallbackShortcuts(
       bindings: {
         const SingleActivator(LogicalKeyboardKey.space): () {
-          if (page != 2) p.toggle();
+          if (page == HomeTab.music) p.toggle();
         },
         const SingleActivator(
           LogicalKeyboardKey.arrowRight,
@@ -381,6 +373,7 @@ class HomeState extends ConsumerState<Home> {
             if (selecting) {
               stopSelecting();
             } else {
+              likedOpen = false;
               opened = null;
             }
           }
@@ -404,8 +397,9 @@ class HomeState extends ConsumerState<Home> {
                   !queue &&
                   !full &&
                   !selecting &&
+                  !likedOpen &&
                   opened == null &&
-                  (page != 0 || crumbs.isEmpty),
+                  (page != HomeTab.search || crumbs.isEmpty),
               onPopInvokedWithResult: (didPop, result) {
                 if (didPop) return;
                 if (queue) {
@@ -415,7 +409,8 @@ class HomeState extends ConsumerState<Home> {
                 } else if (selecting) {
                   stopSelecting();
                   update();
-                } else if (opened != null) {
+                } else if (opened != null || likedOpen) {
+                  likedOpen = false;
                   opened = null;
                   update();
                 } else {
@@ -425,41 +420,62 @@ class HomeState extends ConsumerState<Home> {
               },
               child: Scaffold(
                 body: SafeArea(
+                  left: false,
+                  right: false,
+                  bottom: wide || full,
                   child: Stack(
                     children: [
                       Column(
                         children: [
                           Expanded(
-                            child: Row(
-                              children: [
-                                if (wide && !full) side(),
-                                Expanded(child: full ? immersive() : body()),
-                                if (queue &&
-                                    wide &&
-                                    MediaQuery.sizeOf(context).width >= 990)
-                                  SizedBox(width: 310, child: panel),
-                              ],
+                            child: SafeArea(
+                              top: false,
+                              bottom: false,
+                              child: Column(
+                                children: [
+                                  Expanded(
+                                    child: Row(
+                                      children: [
+                                        if (wide && !full) side(),
+                                        Expanded(
+                                          child: full ? immersive() : body(),
+                                        ),
+                                        if (queue &&
+                                            wide &&
+                                            MediaQuery.sizeOf(context).width >=
+                                                990)
+                                          SizedBox(width: 310, child: panel),
+                                      ],
+                                    ),
+                                  ),
+                                  if (p.problem != null && keyboard == 0)
+                                    ListTile(
+                                      title: text(p.problem!),
+                                      trailing: button(Icons.close, '关闭', () {
+                                        p.problem = null;
+                                        update();
+                                      }),
+                                    ),
+                                  if (!full &&
+                                      p.song != null &&
+                                      keyboard == 0 &&
+                                      (!short || page != HomeTab.search))
+                                    bar(),
+                                ],
+                              ),
                             ),
                           ),
-                          if (p.problem != null)
-                            ListTile(
-                              title: text(p.problem!),
-                              trailing: button(Icons.close, '关闭', () {
-                                p.problem = null;
-                                update();
-                              }),
-                            ),
-                          if (!full && p.song != null) bar(),
-                          if (!wide && !full)
+                          if (!wide && !full && !(short && keyboard > 0))
                             NavigationBar(
                               height: 64,
-                              selectedIndex: page,
-                              onDestinationSelected: go,
+                              selectedIndex: page.index,
+                              onDestinationSelected: (i) =>
+                                  go(HomeTab.values[i]),
                               destinations: [
-                                for (int i = 0; i < pages.length; i++)
+                                for (final tab in HomeTab.values)
                                   NavigationDestination(
-                                    icon: Icon(icons[i]),
-                                    label: pages[i],
+                                    icon: Icon(tab.icon),
+                                    label: tab.label,
                                   ),
                               ],
                             ),
@@ -476,7 +492,10 @@ class HomeState extends ConsumerState<Home> {
                           alignment: Alignment.bottomCenter,
                           child: FractionallySizedBox(
                             heightFactor: .68,
-                            child: panel,
+                            child: Material(
+                              color: c.surface,
+                              child: SafeArea(top: false, child: panel),
+                            ),
                           ),
                         ),
                       ],
@@ -491,6 +510,17 @@ class HomeState extends ConsumerState<Home> {
     );
   }
 
+  String get title => switch (page) {
+    HomeTab.music when likedOpen => '我喜欢的音乐',
+    HomeTab.music => opened?.name ?? page.label,
+    HomeTab.search when search.text.isEmpty =>
+      crumbs.lastOrNull?.label ?? page.label,
+    _ => page.label,
+  };
+  bool get browsing =>
+      page == HomeTab.search && crumbs.isNotEmpty && search.text.isEmpty;
+  bool get typing =>
+      page == HomeTab.search && MediaQuery.viewInsetsOf(context).bottom > 0;
   Widget body() => Padding(
     padding: EdgeInsets.fromLTRB(
       wide ? 36 : 18,
@@ -501,68 +531,62 @@ class HomeState extends ConsumerState<Home> {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          children: [
-            if (page == 1 && opened != null)
-              button(Icons.arrow_back_ios_new_rounded, '返回歌单', () {
-                opened = null;
-                stopSelecting();
-                update();
-              }),
-            if (page == 0 && crumbs.isNotEmpty)
-              button(Icons.arrow_back_ios_new_rounded, '返回', () {
-                stopSelecting();
-                crumbs.removeLast();
-                load();
-              }),
-            Expanded(
-              child: text(
-                page == 0
-                    ? crumbs.lastOrNull?.name ?? '音乐'
-                    : page == 1
-                    ? opened?.name ?? '我的音乐'
-                    : pages[page],
-                26,
-                true,
+        if (!typing) ...[
+          Row(
+            children: [
+              if (page == HomeTab.music && (opened != null || likedOpen))
+                button(Icons.arrow_back_ios_new_rounded, '返回歌单', () {
+                  likedOpen = false;
+                  opened = null;
+                  stopSelecting();
+                  update();
+                }),
+              if (browsing)
+                button(Icons.arrow_back_ios_new_rounded, '返回', () {
+                  stopSelecting();
+                  crumbs.removeLast();
+                  load();
+                }),
+              Expanded(child: text(title, 26, true)),
+              if (page == HomeTab.music && opened != null) mixMenu(opened!),
+              PopupMenuButton<ThemeMode>(
+                tooltip: '外观',
+                icon: Icon(
+                  c.brightness == Brightness.light
+                      ? Icons.light_mode_outlined
+                      : Icons.dark_mode_outlined,
+                  size: 21,
+                ),
+                initialValue: appearance.value,
+                itemBuilder: (_) => [
+                  for (final item in ThemeMode.values)
+                    PopupMenuItem(
+                      value: item,
+                      child: Text(['跟随系统', '浅色', '深色'][item.index]),
+                    ),
+                ],
+                onSelected: (m) {
+                  appearance.value = m;
+                  p.db.save('theme', m.index);
+                },
               ),
-            ),
-            if (page == 1 && opened != null) mixMenu(opened!),
-            PopupMenuButton<ThemeMode>(
-              tooltip: '外观',
-              icon: Icon(
-                c.brightness == Brightness.light
-                    ? Icons.light_mode_outlined
-                    : Icons.dark_mode_outlined,
-                size: 21,
-              ),
-              initialValue: appearance.value,
-              itemBuilder: (_) => [
-                for (final item in ThemeMode.values)
-                  PopupMenuItem(
-                    value: item,
-                    child: Text(['跟随系统', '浅色', '深色'][item.index]),
-                  ),
-              ],
-              onSelected: (m) {
-                appearance.value = m;
-                p.db.save('theme', m.index);
-              },
-            ),
-            if (page == 0 && p.lib != null)
-              button(
-                Icons.refresh_rounded,
-                '刷新',
-                busy
-                    ? null
-                    : () {
-                        stopSelecting();
-                        load();
-                      },
-              ),
-          ],
-        ),
-        const SizedBox(height: 18),
-        if (busy) const LinearProgressIndicator(),
+              if (browsing)
+                button(
+                  Icons.refresh_rounded,
+                  '刷新',
+                  busy
+                      ? null
+                      : () {
+                          stopSelecting();
+                          load();
+                        },
+                ),
+            ],
+          ),
+          SizedBox(height: MediaQuery.sizeOf(context).height < 450 ? 4 : 18),
+        ],
+        if (busy || p.working) const LinearProgressIndicator(),
+        if (p.progress != null) text(p.progress!, 13),
         if (error != null)
           Padding(
             padding: const EdgeInsets.all(10),
@@ -570,875 +594,20 @@ class HomeState extends ConsumerState<Home> {
           ),
         Expanded(
           child: switch (page) {
-            2 => settings(),
-            1 => p.personal == null ? welcome() : myPage(),
-            _ => p.lib == null ? welcome() : library(),
+            HomeTab.settings => settings(),
+            HomeTab.search => searchPage(),
+            HomeTab.music =>
+              p.personal == null
+                  ? Center(
+                      child: TextButton(
+                        onPressed: () => go(HomeTab.settings),
+                        child: const Text('打开设置'),
+                      ),
+                    )
+                  : myPage(),
           },
         ),
       ],
     ),
   );
-  Widget welcome() => Center(
-    child: SingleChildScrollView(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          art(null, 108),
-          const SizedBox(height: 25),
-          text('连接你的音乐库', 22, true),
-          const SizedBox(height: 22),
-          FilledButton.icon(
-            onPressed: () => go(2),
-            icon: const Icon(Icons.add_rounded),
-            label: const Text('连接 WebDAV'),
-          ),
-        ],
-      ),
-    ),
-  );
-  Future<void> clearCache() async {
-    final library = p.lib;
-    if (library == null) return;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('清空缓存？'),
-        content: library.current == null ? null : const Text('保留正在播放的歌曲'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('清空'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !mounted || library != p.lib) return;
-    library.stopPreload();
-    for (final song in library.files.values.toList()) {
-      library.remove(song);
-    }
-    update();
-  }
-
-  Widget settings() => ListView(
-    children: [
-      Align(
-        alignment: Alignment.topLeft,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 540),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              text('WebDAV', 18, true),
-              const SizedBox(height: 18),
-              for (final e in [
-                (address, '服务器地址'),
-                (user, '用户名'),
-                (password, '密码'),
-              ])
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 14),
-                  child: TextField(
-                    controller: e.$1,
-                    obscureText: e.$1 == password,
-                    autocorrect: false,
-                    decoration: InputDecoration(labelText: e.$2),
-                  ),
-                ),
-              FilledButton(
-                onPressed: busy ? null : connect,
-                child: const Text('测试并保存'),
-              ),
-              const SizedBox(height: 30),
-              text('缓存', 18, true),
-              Row(
-                children: [
-                  const Expanded(child: Text('缓存上限')),
-                  DropdownButton<int>(
-                    value: (p.lib?.limit ?? p.cacheLimit) ~/ 1073741824,
-                    items: [
-                      for (final gb in [1, 2, 5, 10, 20, 50])
-                        DropdownMenuItem(value: gb, child: Text('$gb GB')),
-                    ],
-                    onChanged: (v) {
-                      if (v == null) return;
-                      p.cacheLimit = v * 1073741824;
-                      p.lib?.limit = p.cacheLimit;
-                      p.db.save('limit', p.cacheLimit);
-                      p.lib?.trim();
-                      update();
-                    },
-                  ),
-                ],
-              ),
-              Row(
-                children: [
-                  Expanded(
-                    child: text(
-                      '已用 ${size(p.lib?.used ?? 0)} · ${p.lib?.files.length ?? 0} 首',
-                      14,
-                      false,
-                      c.onSurfaceVariant,
-                    ),
-                  ),
-                  TextButton(
-                    onPressed:
-                        p.lib?.files.keys.any((url) => url != p.lib?.current) ==
-                            true
-                        ? clearCache
-                        : null,
-                    child: const Text('清空缓存'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    ],
-  );
-  Widget library() {
-    final l = p.lib;
-    final rows = offline
-        ? (l?.files.values.toList().reversed.toList() ?? <Song>[])
-        : items;
-    return trackList(rows);
-  }
-
-  Widget trackList(
-    List<Song> rows, {
-    bool history = false,
-    Mix? mix,
-    String? empty,
-  }) {
-    final songs = rows.where((s) => !s.folder).toList();
-    final inSelect = selecting && songs.isNotEmpty;
-    final columns =
-        wide && (!queue || MediaQuery.sizeOf(context).width >= 1090);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (inSelect)
-          selectionBar(songs, mix: mix, history: history)
-        else
-          Wrap(
-            spacing: 10,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              FilledButton.icon(
-                onPressed: songs.isEmpty
-                    ? null
-                    : () => p.select(songs, songs.first),
-                icon: const Icon(Icons.play_arrow_rounded),
-                label: const Text('播放全部'),
-              ),
-              text(
-                '${songs.length} 首${page == 0 && offline ? '  ·  离线' : ''}',
-                13,
-                false,
-                c.onSurfaceVariant,
-              ),
-              if (songs.isNotEmpty)
-                button(Icons.checklist_rounded, '批量操作', () {
-                  selecting = true;
-                  update();
-                }),
-              if (mix != null && songs.length > 1)
-                PopupMenuButton<MixSort>(
-                  tooltip: '歌单排序',
-                  icon: const Icon(Icons.sort_rounded),
-                  onSelected: (sort) => p.personal!.sortMix(mix, sort),
-                  itemBuilder: (_) => [
-                    for (final sort in MixSort.values)
-                      PopupMenuItem(
-                        value: sort,
-                        child: Text(
-                          sort == MixSort.reverse
-                              ? sort.label
-                              : '按${sort.label}升序',
-                        ),
-                      ),
-                  ],
-                ),
-              if (history && songs.isNotEmpty) ...[
-                ActionChip(
-                  avatar: const Icon(Icons.swap_vert_rounded, size: 17),
-                  label: Text(popular ? '按播放次数' : '按最近播放'),
-                  side: BorderSide.none,
-                  backgroundColor: c.surfaceContainerHigh,
-                  onPressed: () {
-                    popular = !popular;
-                    update();
-                  },
-                ),
-                button(Icons.delete_outline_rounded, '清空历史', clearHistory),
-              ],
-            ],
-          ),
-        const SizedBox(height: 14),
-        if (columns)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            child: Row(
-              children: [
-                Expanded(flex: 5, child: text('标题', 13, false, c.outline)),
-                Expanded(
-                  flex: 3,
-                  child: text(history ? '最近播放' : '专辑', 13, false, c.outline),
-                ),
-                SizedBox(
-                  width: 88,
-                  child: text(history ? '次数' : '格式', 13, false, c.outline),
-                ),
-                SizedBox(
-                  width: inSelect ? 54 : 150,
-                  child: text('时长', 13, false, c.outline),
-                ),
-              ],
-            ),
-          ),
-        Expanded(
-          child: rows.isEmpty
-              ? Center(
-                  child: text(
-                    empty ??
-                        (busy || error != null
-                            ? ''
-                            : offline
-                            ? '暂无可离线播放的歌曲'
-                            : '此目录暂无音乐'),
-                    15,
-                    false,
-                    c.outline,
-                  ),
-                )
-              : mix != null && !inSelect
-              ? ReorderableListView.builder(
-                  buildDefaultDragHandles: false,
-                  itemCount: rows.length,
-                  onReorderItem: (from, to) =>
-                      p.personal!.reorder(mix, from, to),
-                  itemBuilder: (_, i) => KeyedSubtree(
-                    key: ValueKey(rows[i].url),
-                    child: row(
-                      rows,
-                      rows[i],
-                      compact: !columns,
-                      mix: mix,
-                      dragIndex: i,
-                    ),
-                  ),
-                )
-              : ListView.builder(
-                  itemCount: rows.length,
-                  itemBuilder: (_, i) => row(
-                    rows,
-                    rows[i],
-                    compact: !columns,
-                    history: history,
-                    mix: mix,
-                    multi: inSelect,
-                  ),
-                ),
-        ),
-      ],
-    );
-  }
-
-  Widget row(
-    List<Song> rows,
-    Song s, {
-    bool compact = false,
-    bool history = false,
-    Mix? mix,
-    int? dragIndex,
-    bool multi = false,
-    bool queued = false,
-  }) {
-    final playing = p.song?.url == s.url;
-    final song = p.lib?.files[s.url] ?? s;
-    final heard = history ? p.personal!.history[s.url] : null;
-    void tap() {
-      if (multi) {
-        if (!s.folder) {
-          if (!selection.add(s.url)) selection.remove(s.url);
-          update();
-        }
-        return;
-      }
-      if (s.folder) {
-        crumbs.add(s);
-        load();
-      } else {
-        if (queued) {
-          p.jump(s.url);
-        } else {
-          p.select(rows, s);
-        }
-      }
-    }
-
-    Future<void> menu(Offset at) async {
-      final a = await showMenu<int>(
-        context: context,
-        position: RelativeRect.fromLTRB(at.dx, at.dy, 0, 0),
-        items: [
-          const PopupMenuItem(value: 0, child: Text('播放')),
-          if (!playing) const PopupMenuItem(value: 6, child: Text('下一首播放')),
-          if (!playing) const PopupMenuItem(value: 7, child: Text('添加到队列末尾')),
-          if (queued) const PopupMenuItem(value: 8, child: Text('从队列移除')),
-          PopupMenuItem(value: 2, child: Text(isLiked(s) ? '取消收藏' : '收藏')),
-          const PopupMenuItem(value: 3, child: Text('添加到歌单')),
-          if (mix != null) const PopupMenuItem(value: 4, child: Text('从歌单移除')),
-          if (history) const PopupMenuItem(value: 5, child: Text('移除播放记录')),
-          if (p.lib!.files.containsKey(s.url) && p.lib!.current != s.url)
-            const PopupMenuItem(value: 1, child: Text('删除缓存')),
-        ],
-      );
-      if (!mounted) return;
-      if (a == 6 || a == 7) enqueue([song], a == 6);
-      if (a == 8) await p.removeQueued(s.url);
-      if (a == 2) toggleLike(s);
-      if (a == 3) await addToMix([song]);
-      if (a == 4 && mix != null) p.personal!.remove(mix, s.url);
-      if (a == 5) p.personal!.forget(s.url);
-      if (a == 0) tap();
-      if (a == 1) {
-        p.lib!.remove(s);
-        update();
-      }
-    }
-
-    return Material(
-      color: playing ? c.primary.withValues(alpha: .1) : Colors.transparent,
-      borderRadius: BorderRadius.circular(13),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(13),
-        onTap: tap,
-        onSecondaryTapDown: s.folder || multi
-            ? null
-            : (d) => menu(d.globalPosition),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 14),
-          child: Row(
-            children: [
-              Expanded(
-                flex: 5,
-                child: Row(
-                  children: [
-                    if (multi && !s.folder)
-                      Checkbox(
-                        value: selection.contains(s.url),
-                        onChanged: (_) => tap(),
-                      )
-                    else if (dragIndex != null)
-                      ReorderableDragStartListener(
-                        index: dragIndex,
-                        child: SizedBox(
-                          width: 30,
-                          height: 42,
-                          child: Align(
-                            alignment: Alignment.centerLeft,
-                            child: Icon(
-                              Icons.drag_handle_rounded,
-                              size: 20,
-                              color: c.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                      ),
-                    s.folder
-                        ? SizedBox.square(
-                            dimension: 42,
-                            child: Icon(
-                              Icons.folder_rounded,
-                              color: c.primary,
-                              size: 35,
-                            ),
-                          )
-                        : art(song, 42),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          text(
-                            song.label,
-                            14,
-                            true,
-                            playing ? c.primary : null,
-                          ),
-                          if (!s.folder && (song.artist.isNotEmpty || compact))
-                            text(
-                              heard != null && compact
-                                  ? '${whenPlayed(heard.at)} · ${heard.count} 次'
-                                  : song.artist.isEmpty
-                                  ? song.format
-                                  : song.artist,
-                              12,
-                              false,
-                              c.onSurfaceVariant,
-                            ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                ),
-              ),
-              if (s.folder)
-                const Icon(Icons.chevron_right_rounded)
-              else ...[
-                if (wide && !compact) ...[
-                  Expanded(
-                    flex: 3,
-                    child: text(
-                      heard != null
-                          ? whenPlayed(heard.at)
-                          : song.album.isEmpty
-                          ? '—'
-                          : song.album,
-                      13,
-                      false,
-                      c.onSurfaceVariant,
-                    ),
-                  ),
-                  SizedBox(
-                    width: 88,
-                    child: text(
-                      heard == null ? song.format : '${heard.count}',
-                      12,
-                    ),
-                  ),
-                  SizedBox(
-                    width: 54,
-                    child: text(
-                      song.seconds > 0 ? clock(song.seconds) : '—',
-                      13,
-                    ),
-                  ),
-                ],
-                if (!multi) ...[
-                  heart(s),
-                  Builder(
-                    builder: (ctx) => button(
-                      Icons.more_horiz_rounded,
-                      '更多',
-                      () => menu(
-                        (ctx.findRenderObject() as RenderBox).localToGlobal(
-                          Offset.zero,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ],
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget queuePanel() => Material(
-    color: c.surfaceContainerLow,
-    child: Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(left: 14, top: 6, bottom: 6),
-          child: Row(
-            children: [
-              Expanded(child: text('播放队列 · ${p.queue.length}', 16, true)),
-              button(Icons.my_location_rounded, '定位当前歌曲', locate),
-              button(
-                Icons.playlist_add_rounded,
-                '添加到歌单',
-                () => addToMix(p.queue),
-              ),
-              button(Icons.delete_outline_rounded, '清空队列', () async {
-                if (await confirm('清空队列并停止播放？', '清空') && mounted) {
-                  await p.clearQueue();
-                }
-              }),
-              button(Icons.close, '关闭', openQueue),
-            ],
-          ),
-        ),
-        Expanded(
-          child: ReorderableListView.builder(
-            scrollController: queueScroll,
-            itemExtent: 68,
-            buildDefaultDragHandles: false,
-            itemCount: p.queue.length,
-            onReorderItem: (from, to) => p.editQueue((q) => q.move(from, to)),
-            itemBuilder: (_, i) => KeyedSubtree(
-              key: ValueKey(p.queue[i].url),
-              child: row(
-                p.queue,
-                p.queue[i],
-                compact: true,
-                queued: true,
-                dragIndex: i,
-              ),
-            ),
-          ),
-        ),
-      ],
-    ),
-  );
-
-  Widget playButton() => IconButton.filled(
-    tooltip: p.playing ? '暂停' : '播放',
-    onPressed: p.toggle,
-    icon: Icon(
-      p.playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-      size: 30,
-    ),
-  );
-  Widget controls() => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      button(modes[p.mode], '播放模式', nextMode),
-      button(Icons.skip_previous_rounded, '上一首', () => p.step(-1), 27),
-      playButton(),
-      button(Icons.skip_next_rounded, '下一首', () => p.step(1), 27),
-      button(Icons.queue_music_rounded, '播放队列', openQueue),
-    ],
-  );
-  Widget progress() {
-    final d = p.loaded
-        ? p.player.state.duration.inMilliseconds
-        : (p.song?.seconds ?? 0) * 1000;
-    return Row(
-      children: [
-        text(clock(p.position.inSeconds), 11),
-        Expanded(
-          child: Slider(
-            value: d == 0 ? 0 : (p.position.inMilliseconds / d).clamp(0, 1),
-            onChanged: (v) {
-              if (d <= 0) return;
-              final value = Duration(milliseconds: (d * v).round());
-              if (p.loaded) {
-                p.player.seek(value);
-              } else {
-                p.saved = value;
-                p.persist();
-                update();
-              }
-            },
-          ),
-        ),
-        text(clock(d ~/ 1000), 11),
-      ],
-    );
-  }
-
-  Widget info(double scale) => InkWell(
-    borderRadius: BorderRadius.circular(10),
-    onTap: expand,
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        art(p.song, scale),
-        const SizedBox(width: 12),
-        Flexible(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              text(p.song!.label, 15, true),
-              text(
-                p.song!.artist.isEmpty ? p.song!.format : p.song!.artist,
-                12,
-                false,
-                c.onSurfaceVariant,
-              ),
-            ],
-          ),
-        ),
-      ],
-    ),
-  );
-  Widget bar() => Container(
-    margin: wide ? EdgeInsets.zero : const EdgeInsets.all(8),
-    padding: EdgeInsets.symmetric(
-      horizontal: wide ? 28 : 10,
-      vertical: wide ? 6 : 10,
-    ),
-    decoration: BoxDecoration(
-      color: c.surfaceContainer,
-      borderRadius: BorderRadius.circular(wide ? 0 : 20),
-    ),
-    child: Row(
-      children: [
-        Expanded(
-          child: Row(
-            children: [
-              Flexible(child: info(wide ? 56 : 42)),
-              const SizedBox(width: 4),
-              heart(p.song!),
-            ],
-          ),
-        ),
-        if (wide) ...[
-          Expanded(
-            flex: 2,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                controls(),
-                SizedBox(height: 32, child: progress()),
-              ],
-            ),
-          ),
-          Expanded(
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                const Icon(Icons.volume_up_outlined, size: 20),
-                Flexible(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 140),
-                    child: Slider(
-                      value: p.player.state.volume.clamp(0, 100),
-                      max: 100,
-                      onChanged: (v) {
-                        p.player.setVolume(v);
-                        update();
-                      },
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ] else ...[
-          playButton(),
-          button(Icons.queue_music, '播放队列', openQueue),
-        ],
-      ],
-    ),
-  );
-  bool showLyrics = true;
-  void seekLine(Duration position) {
-    if (p.loaded) {
-      p.player.seek(position);
-    } else {
-      p.saved = position;
-      p.persist();
-      update();
-    }
-  }
-
-  String? artKey;
-  Widget immersive() {
-    final s = p.song!, f = p.lib!.cover(s);
-    final key = f.existsSync() ? f.path : '';
-    if (artKey != key) {
-      artKey = key;
-      if (key.isEmpty) {
-        tone = null;
-      } else {
-        ColorScheme.fromImageProvider(provider: FileImage(f)).then((v) {
-          if (key == artKey) {
-            tone = v.primary;
-            update();
-          }
-        });
-      }
-    }
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 500),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            Color.alphaBlend(
-              (tone ?? c.primary).withValues(alpha: .34),
-              c.surface,
-            ),
-            c.surface,
-          ],
-        ),
-      ),
-      child: Column(
-        children: [
-          Row(
-            children: [
-              button(Icons.keyboard_arrow_down_rounded, '收起', expand, 30),
-              const Spacer(),
-              heart(s),
-              button(
-                Icons.playlist_add_rounded,
-                '添加到歌单',
-                () => addToMix([p.lib?.files[s.url] ?? s]),
-                25,
-              ),
-              if (p.lyrics.lines.isNotEmpty)
-                button(
-                  showLyrics ? Icons.lyrics_rounded : Icons.lyrics_outlined,
-                  showLyrics ? '隐藏歌词' : '显示歌词',
-                  () {
-                    showLyrics = !showLyrics;
-                    update();
-                  },
-                  24,
-                ),
-              if (p.loadingLyrics && p.lyrics.lines.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.all(16),
-                  child: SizedBox.square(
-                    dimension: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                ),
-              const SizedBox(width: 12),
-            ],
-          ),
-          Expanded(
-            child: LayoutBuilder(
-              builder: (_, box) {
-                final hasLyrics = showLyrics && p.lyrics.lines.isNotEmpty;
-                final split = box.maxWidth >= 740;
-                final side = (split ? box.maxWidth * .31 : box.maxWidth * .76)
-                    .clamp(0.0, 360.0);
-                final cover = AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 340),
-                  child: KeyedSubtree(
-                    key: ValueKey(s.url),
-                    child: art(s, side),
-                  ),
-                );
-                final subtitle = [
-                  s.artist,
-                  s.album,
-                ].where((i) => i.isNotEmpty).join(' · ');
-                final details = Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    text(s.label, 23, true),
-                    if (subtitle.isNotEmpty) ...[
-                      const SizedBox(height: 7),
-                      text(subtitle),
-                    ],
-                    const SizedBox(height: 16),
-                    progress(),
-                    controls(),
-                  ],
-                );
-                if (!hasLyrics) {
-                  return Center(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.all(20),
-                      child: split
-                          ? Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                cover,
-                                const SizedBox(width: 46),
-                                SizedBox(width: 310, child: details),
-                              ],
-                            )
-                          : Column(
-                              children: [
-                                cover,
-                                const SizedBox(height: 30),
-                                details,
-                              ],
-                            ),
-                    ),
-                  );
-                }
-                final lyrics = LyricView(
-                  key: ValueKey(s.url),
-                  lyrics: p.lyrics,
-                  position: p.position,
-                  seek: seekLine,
-                  compact: !split,
-                );
-                if (split) {
-                  final width = (box.maxWidth * .36).clamp(270.0, 410.0);
-                  final edge = (box.maxWidth * .06).clamp(20.0, 100.0);
-                  return Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 1440),
-                      child: Padding(
-                        padding: EdgeInsets.fromLTRB(edge, 0, edge, 24),
-                        child: Row(
-                          children: [
-                            SizedBox(
-                              width: width,
-                              child: SingleChildScrollView(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    art(
-                                      s,
-                                      side.clamp(
-                                        0.0,
-                                        (box.maxHeight - 215).clamp(
-                                          140.0,
-                                          360.0,
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(height: 24),
-                                    details,
-                                  ],
-                                ),
-                              ),
-                            ),
-                            SizedBox(width: edge),
-                            Expanded(child: lyrics),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
-                }
-                return Padding(
-                  padding: const EdgeInsets.fromLTRB(18, 0, 18, 16),
-                  child: Column(
-                    children: [
-                      if (box.maxHeight > 300)
-                        InkWell(
-                          onTap: () {
-                            showLyrics = false;
-                            update();
-                          },
-                          child: Row(
-                            children: [
-                              art(s, 54),
-                              const SizedBox(width: 14),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    text(s.label, 18, true),
-                                    if (subtitle.isNotEmpty) text(subtitle, 13),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      Expanded(child: lyrics),
-                      progress(),
-                      controls(),
-                    ],
-                  ),
-                );
-              },
-            ),
-          ),
-        ],
-      ),
-    );
-  }
 }

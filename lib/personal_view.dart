@@ -3,8 +3,24 @@ part of 'main.dart';
 extension PersonalView on HomeState {
   MyMusic get mine => p.personal!;
   bool isLiked(Song song) => mine.favorites.contains(song.url);
-  void toggleLike(Song s) =>
-      mine.setLiked([p.lib!.files[s.url] ?? s], !isLiked(s));
+  Future<bool> editMusic(
+    void Function() change, [
+    List<Song> songs = const [],
+  ]) async {
+    final name = opened?.name;
+    final ok = await p.change(change, songs);
+    if (!ok && mounted && name != null) {
+      opened = mine.mixes.where((m) => m.name == name).firstOrNull;
+      update();
+    }
+    return ok && mounted;
+  }
+
+  Future<void> toggleLike(Song s) async {
+    final add = !isLiked(s);
+    await editMusic(() => mine.setLiked([s], add), add ? [s] : []);
+  }
+
   Widget heart(Song s) {
     final liked = isLiked(s);
     return IconButton(
@@ -16,17 +32,6 @@ extension PersonalView on HomeState {
         size: 21,
       ),
     );
-  }
-
-  String whenPlayed(DateTime at) {
-    final now = DateTime.now();
-    String two(int i) => i.toString().padLeft(2, '0');
-    final date = DateUtils.isSameDay(now, at)
-        ? '今天'
-        : DateUtils.isSameDay(now.subtract(const Duration(days: 1)), at)
-        ? '昨天'
-        : '${at.year == now.year ? '' : '${at.year}/'}${two(at.month)}/${two(at.day)}';
-    return '$date ${two(at.hour)}:${two(at.minute)}';
   }
 
   void message(String label) {
@@ -59,10 +64,6 @@ extension PersonalView on HomeState {
           ),
         ) ??
         false;
-  }
-
-  Future<void> clearHistory() async {
-    if (await confirm('清空播放历史和播放次数？', '清空') && mounted) mine.forget();
   }
 
   Future<String?> mixName([Mix? mix]) async {
@@ -155,13 +156,23 @@ extension PersonalView on HomeState {
       ),
     );
     if (target == null || !mounted) return;
-    int count;
+    int count = 0;
     if (target < 0) {
       final name = await mixName();
       if (name == null || !mounted) return;
-      count = mine.create(name, songs).urls.length;
+      if (!await editMusic(
+        () => count = mine.create(name, songs).urls.length,
+        songs,
+      )) {
+        return;
+      }
     } else {
-      count = mine.add(mine.mixes[target], songs);
+      if (!await editMusic(
+        () => count = mine.add(mine.mixes[target], songs),
+        songs,
+      )) {
+        return;
+      }
     }
     stopSelecting();
     update();
@@ -187,17 +198,19 @@ extension PersonalView on HomeState {
         playMix(mix);
       } else if (action == 'rename') {
         final name = await mixName(mix);
-        if (name != null && mounted) mine.rename(mix, name);
+        if (name != null && mounted) {
+          await editMusic(() => mine.rename(mix, name));
+        }
       } else if (await confirm('删除歌单「${mix.name}」？', '删除') && mounted) {
         if (opened == mix) {
           opened = null;
           stopSelecting();
         }
-        mine.delete(mix);
+        await editMusic(() => mine.delete(mix));
       }
     },
   );
-  Widget selectionBar(List<Song> songs, {Mix? mix, bool history = false}) {
+  Widget selectionBar(List<Song> songs, {Mix? mix}) {
     final picked = songs.where((s) => selection.contains(s.url)).toList();
     final allSelected = songs.isNotEmpty && picked.length == songs.length;
     final remove = picked.isNotEmpty && picked.every(isLiked);
@@ -235,8 +248,14 @@ extension PersonalView on HomeState {
           remove ? '批量取消收藏' : '批量收藏',
           picked.isEmpty
               ? null
-              : () {
-                  final n = mine.setLiked(picked, !remove);
+              : () async {
+                  var n = 0;
+                  if (!await editMusic(
+                    () => n = mine.setLiked(picked, !remove),
+                    remove ? [] : picked,
+                  )) {
+                    return;
+                  }
                   stopSelecting();
                   update();
                   message(
@@ -255,24 +274,16 @@ extension PersonalView on HomeState {
             '从歌单移除',
             picked.isEmpty
                 ? null
-                : () {
-                    final n = mine.removeMany(mix, picked.map((s) => s.url));
+                : () async {
+                    var n = 0;
+                    if (!await editMusic(
+                      () => n = mine.removeMany(mix, picked.map((s) => s.url)),
+                    )) {
+                      return;
+                    }
                     stopSelecting();
                     update();
                     if (n > 0) message('已从歌单移除 $n 首');
-                  },
-          ),
-        if (history)
-          button(
-            Icons.delete_outline_rounded,
-            '移除播放记录',
-            picked.isEmpty
-                ? null
-                : () {
-                    final n = mine.forgetMany(picked.map((s) => s.url));
-                    stopSelecting();
-                    update();
-                    if (n > 0) message('已移除 $n 条播放记录');
                   },
           ),
         button(Icons.close_rounded, '结束选择', () {
@@ -316,58 +327,76 @@ extension PersonalView on HomeState {
   }
 
   Widget playlists() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return ListView(
       children: [
-        FilledButton.icon(
-          onPressed: () async {
-            final name = await mixName();
-            if (name != null && mounted) mine.create(name);
+        ListTile(
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 6,
+            vertical: 8,
+          ),
+          leading: Container(
+            width: 52,
+            height: 52,
+            decoration: BoxDecoration(
+              color: const Color(0xffec6275).withValues(alpha: .12),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: const Icon(Icons.favorite_rounded, color: Color(0xffec6275)),
+          ),
+          title: text('我喜欢的音乐', 16, true),
+          subtitle: text(
+            '${mine.favorites.length} 首',
+            13,
+            false,
+            c.onSurfaceVariant,
+          ),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () {
+            likedOpen = true;
+            update();
           },
-          icon: const Icon(Icons.add_rounded),
-          label: const Text('新建歌单'),
         ),
-        const SizedBox(height: 14),
-        Expanded(
-          child: mine.mixes.isEmpty
-              ? Center(child: text('暂无歌单', 15, false, c.outline))
-              : ListView.builder(
-                  itemCount: mine.mixes.length,
-                  itemBuilder: (_, i) {
-                    final mix = mine.mixes[i];
-                    return ListTile(
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 5,
-                      ),
-                      leading: mixArt(mix, 52),
-                      title: text(mix.name, 16, true),
-                      subtitle: text(
-                        '${mix.urls.length} 首',
-                        13,
-                        false,
-                        c.onSurfaceVariant,
-                      ),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (mix.urls.isNotEmpty)
-                            button(
-                              Icons.play_arrow_rounded,
-                              '播放歌单',
-                              () => playMix(mix),
-                            ),
-                          mixMenu(mix),
-                        ],
-                      ),
-                      onTap: () {
-                        opened = mix;
-                        update();
-                      },
-                    );
-                  },
-                ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(child: text('我的歌单', 18, true)),
+            button(Icons.add, '新建歌单', () async {
+              final name = await mixName();
+              if (name != null && mounted) {
+                await editMusic(() => mine.create(name));
+              }
+            }),
+          ],
         ),
+        if (mine.mixes.isEmpty)
+          Center(child: text('暂无歌单', 15, false, c.outline)),
+        for (final mix in mine.mixes)
+          ListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 6,
+              vertical: 5,
+            ),
+            leading: mixArt(mix, 52),
+            title: text(mix.name, 16, true),
+            subtitle: text(
+              '${mix.urls.length} 首',
+              13,
+              false,
+              c.onSurfaceVariant,
+            ),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (mix.urls.isNotEmpty)
+                  button(Icons.play_arrow_rounded, '播放歌单', () => playMix(mix)),
+                mixMenu(mix),
+              ],
+            ),
+            onTap: () {
+              opened = mix;
+              update();
+            },
+          ),
       ],
     );
   }
@@ -376,44 +405,7 @@ extension PersonalView on HomeState {
     if (opened case final mix?) {
       return trackList(mine.tracks(mix.urls), mix: mix, empty: '暂无歌曲');
     }
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Wrap(
-          spacing: 8,
-          children: [
-            for (final (i, label) in const ['我喜欢', '歌单', '播放历史'].indexed)
-              ChoiceChip(
-                showCheckmark: false,
-                label: Text(label),
-                selected: section == i,
-                selectedColor: c.primary.withValues(alpha: .13),
-                side: BorderSide.none,
-                labelStyle: TextStyle(
-                  color: section == i ? c.primary : c.onSurfaceVariant,
-                  fontWeight: FontWeight.w600,
-                ),
-                onSelected: (_) {
-                  section = i;
-                  stopSelecting();
-                  update();
-                },
-              ),
-          ],
-        ),
-        const SizedBox(height: 14),
-        Expanded(
-          child: switch (section) {
-            0 => trackList(mine.liked, empty: '还没有收藏歌曲'),
-            1 => playlists(),
-            _ => trackList(
-              mine.recent(byCount: popular),
-              history: true,
-              empty: '暂无播放历史',
-            ),
-          },
-        ),
-      ],
-    );
+    if (likedOpen) return trackList(mine.liked, empty: '还没有收藏歌曲');
+    return playlists();
   }
 }
