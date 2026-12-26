@@ -59,6 +59,10 @@ macOS 已配置本地代理入站、网络出站和钥匙串权限。需在签�
 
 ## 变更日志
 
+### v0.0.2 (2026-12-26)
+
+补丁版本，应用内部版本为 0.0.2+2。功能与 v0.01 一致，仅更新版本号与发布说明。安装说明见 [GitHub Release](https://github.com/kentxxq/koolplay/releases/tag/v0.0.2)。
+
 ### v0.01 (2026-12-26)
 
 首次发布 Windows、Android、macOS 和 iOS 构建包。支持 WebDAV 播放、自动缓存、歌词、收藏、歌单、播放历史、队列编辑和下一首预加载。应用内部版本为 0.0.1+1。安装说明见 [GitHub Release](https://github.com/kentxxq/koolplay/releases/tag/v0.01)。
