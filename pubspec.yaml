@@ -1,7 +1,7 @@
 name: koolplay
 description: KoolPlay 个人音乐库
 publish_to: none
-version: 0.1.0+3
+version: 0.2.0+4
 environment:
   sdk: ^3.10.0
 dependencies:

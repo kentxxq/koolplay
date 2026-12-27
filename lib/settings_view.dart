@@ -1,12 +1,13 @@
 part of 'main.dart';
 
 extension SettingsView on HomeState {
-  Future<(String, Dav)?> connection({
+  Future<(String, SourceClient)?> connection({
     MusicSource? source,
     Dav? storage,
     bool cloud = false,
   }) async {
-    final old = source?.dav ?? storage;
+    final old = source?.connection ?? storage;
+    var type = old?.type ?? SourceType.webdav;
     var name = source?.name ?? '';
     var address = old?.root.toString() ?? '';
     if (cloud && address.endsWith('koolplay-lib/')) {
@@ -16,7 +17,7 @@ extension SettingsView on HomeState {
     String? hint;
     bool testing = false;
     bool enteredPassword = false;
-    return showDialog<(String, Dav)>(
+    return showDialog<(String, SourceClient)>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, refresh) {
@@ -26,7 +27,7 @@ extension SettingsView on HomeState {
               hint = null;
             });
             try {
-              final d = Dav(address.trim(), username.trim(), secret);
+              final d = type.connect(address.trim(), username.trim(), secret);
               if (old != null &&
                   secret.isNotEmpty &&
                   !enteredPassword &&
@@ -91,6 +92,21 @@ extension SettingsView on HomeState {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    if (!cloud && source == null)
+                      DropdownButtonFormField<SourceType>(
+                        initialValue: type,
+                        decoration: const InputDecoration(labelText: '类型'),
+                        items: [
+                          for (final t in SourceType.values)
+                            DropdownMenuItem(value: t, child: Text(t.label)),
+                        ],
+                        onChanged: testing
+                            ? null
+                            : (t) => refresh(() {
+                                type = t!;
+                                hint = null;
+                              }),
+                      ),
                     if (!cloud)
                       TextFormField(
                         initialValue: name,
@@ -101,7 +117,11 @@ extension SettingsView on HomeState {
                       initialValue: address,
                       keyboardType: TextInputType.url,
                       autocorrect: false,
-                      decoration: const InputDecoration(labelText: '服务器目录地址'),
+                      decoration: InputDecoration(
+                        labelText: type == SourceType.webdav
+                            ? '服务器目录地址'
+                            : '服务器地址',
+                      ),
                       onChanged: (s) => address = s,
                     ),
                     TextFormField(
@@ -159,7 +179,7 @@ extension SettingsView on HomeState {
       final result = await connection(cloud: true, storage: old);
       old?.client.close();
       if (result == null || !mounted) return;
-      server = result.$2;
+      server = result.$2 as Dav;
     }
     final dest = cloud ? 'WebDAV' : '本地';
     final same = server?.id == p.vault?.id;
@@ -207,7 +227,7 @@ extension SettingsView on HomeState {
     final next = MusicSource(result.$1, result.$2);
     if (next.id != old?.id && p.vault!.sources.containsKey(next.id)) {
       message('音乐源已存在');
-      next.dav.client.close();
+      next.connection.client.close();
       return;
     }
     await p.perform(() => p.setSource(old, next));
@@ -312,13 +332,19 @@ extension SettingsView on HomeState {
         ListTile(
           leading: const Icon(Icons.folder_outlined),
           title: text(src.name),
-          subtitle: text('${src.dav.root.host} · ${src.index.length} 首', 13),
+          subtitle: text(
+            src.remote
+                ? '${src.connection.type.label} · ${src.connection.root.host}'
+                : 'WebDAV · ${src.connection.root.host} · ${src.index.length} 首',
+            13,
+          ),
           onTap: p.working ? null : () => editSource(src),
           trailing: PopupMenuButton<String>(
             enabled: !p.working,
             itemBuilder: (_) => [
               const PopupMenuItem(value: 'edit', child: Text('编辑')),
-              const PopupMenuItem(value: 'scan', child: Text('刷新索引')),
+              if (!src.remote)
+                const PopupMenuItem(value: 'scan', child: Text('刷新索引')),
               const PopupMenuItem(value: 'delete', child: Text('删除音乐源')),
             ],
             onSelected: (action) async {

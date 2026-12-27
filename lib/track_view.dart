@@ -345,10 +345,79 @@ extension TrackView on HomeState {
     );
   }
 
+  void searchChanged() {
+    final keyword = search.text.trim();
+    if (keyword == lastKeyword) return;
+    lastKeyword = keyword;
+    searchTimer?.cancel();
+    final ticket = ++searchRevision;
+    remoteRows.clear();
+    failedSources.clear();
+    offsets.clear();
+    if (keyword.isNotEmpty) {
+      for (final source in p.vault?.sources.values ?? <MusicSource>[]) {
+        if (source.remote) offsets[source] = 0;
+      }
+    }
+    querying = offsets.isNotEmpty;
+    if (querying) {
+      searchTimer = Timer(
+        const Duration(milliseconds: 320),
+        () => searchServers(ticket),
+      );
+    }
+  }
+
+  Future<void> searchServers(int ticket) async {
+    final keyword = search.text.trim();
+    querying = true;
+    final batch = failedSources.isEmpty
+        ? offsets.keys.toList()
+        : failedSources.toList();
+    failedSources.clear();
+    update();
+    await Future.wait(
+      batch.map((source) async {
+        final offset = offsets[source]!;
+        try {
+          final (songs, more) = await (source.connection as MediaServer).page(
+            keyword,
+            offset,
+          );
+          if (!mounted || ticket != searchRevision) return;
+          for (final song in songs) {
+            final scoped = song.scoped(source.id);
+            remoteRows[scoped.url] = scoped;
+          }
+          if (more) {
+            offsets[source] = offset + songs.length;
+          } else {
+            offsets.remove(source);
+          }
+        } catch (_) {
+          if (!mounted || ticket != searchRevision) return;
+          failedSources.add(source);
+        }
+        update();
+      }),
+    );
+    if (!mounted || ticket != searchRevision) return;
+    querying = false;
+    update();
+  }
+
   Widget searchPage() {
     final q = search.text.trim();
     final v = p.vault;
-    final rows = q.isEmpty ? items : v?.search(q) ?? <Song>[];
+    final local = q.isEmpty ? <Song>[] : v?.search(q) ?? <Song>[];
+    final rows = q.isEmpty
+        ? items
+        : remoteRows.isEmpty
+        ? local
+        : {
+            ...remoteRows,
+            for (final song in local) song.url: song,
+          }.values.toList();
     return Column(
       children: [
         TextField(
@@ -370,6 +439,18 @@ extension TrackView on HomeState {
           },
         ),
         const SizedBox(height: 10),
+        if (querying) const LinearProgressIndicator(),
+        if (!querying && offsets.isNotEmpty)
+          TextButton(
+            onPressed: () => searchServers(searchRevision),
+            child: Text(
+              failedSources.isEmpty
+                  ? '加载更多'
+                  : '${failedSources.map((s) => s.name).join("、")} 查询失败，重试',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
         Expanded(
           child: q.isEmpty && crumbs.isEmpty
               ? ListView(
@@ -389,7 +470,7 @@ extension TrackView on HomeState {
                           onTap: () {
                             crumbs.add(
                               Song(
-                                src.dav.root
+                                src.connection.root
                                     .replace(fragment: src.id)
                                     .toString(),
                                 title: src.name,
@@ -401,7 +482,12 @@ extension TrackView on HomeState {
                         ),
                   ],
                 )
-              : trackList(rows, empty: q.isNotEmpty ? '未找到歌曲' : null),
+              : trackList(
+                  rows,
+                  empty: q.isNotEmpty
+                      ? (querying || failedSources.isNotEmpty ? '' : '未找到歌曲')
+                      : null,
+                ),
         ),
       ],
     );

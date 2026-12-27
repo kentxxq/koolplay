@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
@@ -49,7 +50,56 @@ class _Playback extends Playback {
   void persist() {}
 }
 
+class _SearchServer extends MediaServer {
+  _SearchServer(SourceType type)
+    : super(type, 'https://example.org/', 'fake_user', 'fake_password');
+  final pending = Completer<(List<Song>, bool)>();
+  bool fail = true;
+  @override
+  Future<(List<Song>, bool)> page(String keyword, int offset) async {
+    if (keyword == '旧') return pending.future;
+    if (type == SourceType.emby && fail) throw const FormatException();
+    return ([Song('$root$offset.mp3', title: '${type.label}$offset')], false);
+  }
+}
+
 void main() {
+  testWidgets('远程搜索保留成功结果、忽略过期响应、单独重试失败来源', (tester) async {
+    final p = _Playback();
+    final servers = [
+      _SearchServer(SourceType.emby),
+      _SearchServer(SourceType.jellyfin),
+    ];
+    for (final api in servers) {
+      p.vault!.sources[api.id] = MusicSource(api.type.label, api);
+    }
+    addTearDown(p.vault!.close);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [playback.overrideWithValue(p)],
+        child: const KoolPlay(),
+      ),
+    );
+    await tester.tap(find.text('搜索'));
+    await tester.pumpAndSettle();
+    for (final q in ['旧', '新']) {
+      await tester.enterText(find.byType(TextField), q);
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump();
+    }
+    for (final api in servers) {
+      api.pending.complete(([Song('old.mp3', title: '旧歌')], false));
+    }
+    await tester.pumpAndSettle();
+    expect(find.text('旧歌'), findsNothing);
+    expect(find.text('Jellyfin0'), findsOneWidget);
+    servers.first.fail = false;
+    await tester.tap(find.textContaining('查询失败'));
+    await tester.pumpAndSettle();
+    expect(find.text('Emby0'), findsOneWidget);
+    expect(find.text('Jellyfin0'), findsOneWidget);
+  });
+
   testWidgets('导航背景延伸至屏幕底边，内容避开安全区和键盘', (tester) async {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -108,6 +158,18 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('音乐源'), findsOneWidget);
     expect(find.text('缓存'), findsNothing);
+    await tester.tap(find.byTooltip('添加音乐源'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('WebDAV').last);
+    await tester.pumpAndSettle();
+    for (final type in SourceType.values) {
+      expect(find.text(type.label), findsWidgets);
+    }
+    await tester.tap(find.text('Jellyfin').last);
+    await tester.pumpAndSettle();
+    expect(find.text('服务器地址'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
   });
 
   testWidgets('窄屏插队、队列移除、定位和歌单排序', (tester) async {

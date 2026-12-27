@@ -334,15 +334,23 @@ class Playback extends ChangeNotifier {
       if (next.id != previous?.id && v.sources.containsKey(next.id)) {
         throw StateError('重复');
       }
-      await next.dav.list(next.dav.root.toString());
-      await secure.write(key: 'source:${next.id}', value: next.dav.password);
+      try {
+        await next.connection.list(next.connection.root.toString());
+        await secure.write(
+          key: 'source:${next.id}',
+          value: next.connection.password,
+        );
+      } catch (_) {
+        next.connection.client.close(force: true);
+        rethrow;
+      }
     }
     await v.edit(() async {
       if (previous != null) v.sources.remove(previous.id);
       if (next != null) v.sources[next.id] = next;
     }, playing: lib?.current);
-    previous?.dav.client.close(force: true);
-    if (next != null) await scan(next);
+    previous?.connection.client.close(force: true);
+    if (next != null && !next.remote) await scan(next);
     if (previous != null && previous.id != next?.id) {
       await db.save('index:${previous.id}', []);
     }
@@ -362,7 +370,7 @@ class Playback extends ChangeNotifier {
           Song('mix/$i', folder: true, title: m.name),
         for (final src in v.sources.values)
           Song(
-            src.dav.root.replace(fragment: src.id).toString(),
+            src.connection.root.replace(fragment: src.id).toString(),
             folder: true,
             title: src.name,
           ),

@@ -279,13 +279,10 @@ class AudioFiles {
       if (!stored(s)) {
         final source = vault.source(s);
         final range = req.headers.value('range');
-        final r = await source.client.request<ResponseBody>(
+        final r = await source.audio(
           s.original,
-          options: Options(
-            method: req.method,
-            headers: {...source.headers(s.original), 'Range': ?range},
-            responseType: ResponseType.stream,
-          ),
+          method: req.method,
+          range: range,
         );
         out.statusCode = r.statusCode!;
         for (final name in [

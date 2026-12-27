@@ -99,6 +99,14 @@ class Home extends ConsumerStatefulWidget {
 class HomeState extends ConsumerState<Home> {
   late final Playback p = ref.read(playback);
   final search = TextEditingController();
+  String lastKeyword = '';
+  Timer? searchTimer;
+  int searchRevision = 0;
+  final remoteRows = <String, Song>{};
+  final offsets = <MusicSource, int>{};
+  final failedSources = <MusicSource>{};
+  bool querying = false;
+
   HomeTab page = HomeTab.music;
   int revision = 0;
   bool showLyrics = true;
@@ -121,6 +129,7 @@ class HomeState extends ConsumerState<Home> {
   @override
   void initState() {
     super.initState();
+    search.addListener(searchChanged);
     lifecycle = AppLifecycleListener(
       onExitRequested: () async {
         p.persist();
@@ -141,6 +150,7 @@ class HomeState extends ConsumerState<Home> {
   void dispose() {
     queueScroll.dispose();
     lifecycle.dispose();
+    searchTimer?.cancel();
     search.dispose();
     super.dispose();
   }

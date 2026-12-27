@@ -6,13 +6,19 @@ import 'my_music.dart';
 
 class MusicSource {
   String name;
-  final Dav dav;
+  final SourceClient connection;
+  bool get remote => connection is MediaServer;
   List<Song> index = [];
-  MusicSource(this.name, this.dav);
-  String get id => dav.id;
-  List toJson() => [name, dav.root.toString(), dav.user];
+  MusicSource(this.name, this.connection);
+  String get id => connection.id;
+  List toJson() => [
+    name,
+    connection.root.toString(),
+    connection.user,
+    if (remote) connection.type.name,
+  ];
   Future<List<Song>> list(String url) async {
-    final rows = await dav.list(url);
+    final rows = await connection.list(url);
     return [
       for (final s in rows)
         if (!Uri.parse(s.url).pathSegments.contains('koolplay-lib'))
@@ -21,7 +27,8 @@ class MusicSource {
   }
 
   Future<void> scan() async {
-    final todo = [dav.root.toString()];
+    if (remote) throw StateError("媒体服务器使用在线查询");
+    final todo = [connection.root.toString()];
     final seen = <String>{};
     final songs = <String, Song>{};
     while (todo.isNotEmpty) {
@@ -63,7 +70,7 @@ class Vault {
     '${objects[s.url]}.lyrics',
     '${objects[s.url]}.jpg',
   ];
-  Dav source(Song s) => sources[s.sourceId]!.dav;
+  SourceClient source(Song s) => sources[s.sourceId]!.connection;
 
   // 播放进度频繁刷新界面，只有查询或数据发生变化时才重新遍历索引。
   String? _lastQuery;
@@ -176,10 +183,13 @@ class Vault {
     }
     queue = data['queue'];
     for (final row in data['sources']) {
-      final key = hash('${row[1]}\n${row[2]}');
+      final type = row.length == 3
+          ? SourceType.webdav
+          : SourceType.values.byName(row[3]);
+      final key = type.identity(row[1], row[2]);
       final src = MusicSource(
         row[0],
-        Dav(row[1], row[2], await password(key) ?? ''),
+        type.connect(row[1], row[2], await password(key) ?? ''),
       );
       src.index = [
         for (final r in await db.read('index:${src.id}') ?? []) Song.from(r),
@@ -276,18 +286,12 @@ class Vault {
   }
 
   Future<void> download(
-    Dav dav,
+    SourceClient dav,
     String path,
     File target, {
     int bytes = 0,
   }) async {
-    final r = await dav.client.get<ResponseBody>(
-      path,
-      options: Options(
-        headers: dav.headers(path),
-        responseType: ResponseType.stream,
-      ),
-    );
+    final r = await dav.audio(path, download: true);
     if (r.statusCode != 200) throw const FormatException();
     await r.data!.stream.cast<List<int>>().pipe(target.openWrite());
     final n = await target.length();
@@ -461,7 +465,7 @@ class Vault {
       for (final src in sources.values.where(
         (s) => initialSources[s.id] != s,
       )) {
-        src.dav.client.close();
+        src.connection.client.close();
       }
       sources
         ..clear()
@@ -489,10 +493,10 @@ class Vault {
           e.key,
           () => MusicSource(
             e.value.name,
-            Dav(
-              e.value.dav.root.toString(),
-              e.value.dav.user,
-              e.value.dav.password,
+            e.value.connection.type.connect(
+              e.value.connection.root.toString(),
+              e.value.connection.user,
+              e.value.connection.password,
             ),
           )..index = e.value.index,
         );
@@ -505,7 +509,7 @@ class Vault {
 
   void close() {
     for (final src in sources.values) {
-      src.dav.client.close(force: true);
+      src.connection.client.close(force: true);
     }
     cloud?.client.close(force: true);
   }

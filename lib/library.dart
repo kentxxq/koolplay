@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
+import 'dart:math';
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
@@ -8,6 +9,7 @@ import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:xml/xml.dart';
 import 'lyrics.dart';
+part 'media_source.dart';
 
 class Store extends GeneratedDatabase {
   Store(File f) : super(NativeDatabase(f));
@@ -95,10 +97,36 @@ class Song {
         ..lyricVersion = l[9];
 }
 
-class Dav {
+enum SourceType {
+  webdav('WebDAV'),
+  emby('Emby'),
+  jellyfin('Jellyfin'),
+  openSubsonic('OpenSubsonic');
+
+  const SourceType(this.label);
+  final String label;
+  SourceClient connect(String address, String user, String password) =>
+      this == webdav
+      ? Dav(address, user, password)
+      : MediaServer(this, address, user, password);
+  String identity(String root, String user) =>
+      hash('${this == webdav ? "" : "$name:"}$root\n$user');
+}
+
+abstract class SourceClient {
+  final SourceType type;
+  Future<List<Song>> list(String path);
+  Future<Response<ResponseBody>> audio(
+    String path, {
+    bool download = false,
+    String method = 'GET',
+    String? range,
+  });
+  Future<String> fetchLyric(String url) => throw const FormatException();
+
   final Uri root;
   final String user, password;
-  Dav(String address, this.user, this.password)
+  SourceClient(this.type, String address, this.user, this.password)
     : root = Uri.parse(address.endsWith('/') ? address : '$address/') {
     if (!['https', 'http'].contains(root.scheme) ||
         root.host.isEmpty ||
@@ -115,7 +143,27 @@ class Dav {
       receiveTimeout: const Duration(seconds: 20),
     ),
   );
-  String get id => hash('$root\n$user');
+  String get id => type.identity(root.toString(), user);
+}
+
+class Dav extends SourceClient {
+  Dav(String address, String user, String password)
+    : super(SourceType.webdav, address, user, password);
+  @override
+  Future<Response<ResponseBody>> audio(
+    String path, {
+    bool download = false,
+    String method = 'GET',
+    String? range,
+  }) => client.request<ResponseBody>(
+    path,
+    options: Options(
+      method: method,
+      headers: {...headers(path), 'Range': ?range},
+      responseType: ResponseType.stream,
+    ),
+  );
+
   Map<String, String> headers(String url) {
     final uri = Uri.parse(url);
     if (uri.origin != root.origin ||
@@ -131,6 +179,7 @@ class Dav {
     };
   }
 
+  @override
   Future<String> fetchLyric(String url) async {
     final response = await client.get<ResponseBody>(
       url,
@@ -151,6 +200,7 @@ class Dav {
     return text;
   }
 
+  @override
   Future<List<Song>> list(String path) async {
     final res = await client.request<String>(
       path,
@@ -249,10 +299,10 @@ Future<(Song, String?)> metadata(Song s, String path, String art) async {
     try {
       final m = readMetadata(File(path), getImage: true);
       embedded = m.lyrics;
-      s.title = m.title ?? '';
-      s.artist = m.artist ?? '';
-      s.album = m.album ?? '';
-      s.seconds = m.duration?.inSeconds ?? 0;
+      s.title = m.title ?? s.title;
+      s.artist = m.artist ?? s.artist;
+      s.album = m.album ?? s.album;
+      s.seconds = m.duration?.inSeconds ?? s.seconds;
       if (m.pictures.isNotEmpty) {
         File(art).writeAsBytesSync(m.pictures.first.bytes);
       }
