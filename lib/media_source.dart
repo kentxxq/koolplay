@@ -11,7 +11,7 @@ class MediaServer extends SourceClient {
   bool _allowDownload = false;
 
   String get _auth =>
-      'MediaBrowser Client="KoolPlay", Device="${Platform.operatingSystem}", DeviceId="$id", Version="0.2.0"';
+      'MediaBrowser Client="KoolPlay", Device="${Platform.operatingSystem}", DeviceId="$id", Version="0.2.1"';
   Future<void> _login() async {
     final response = await client.post<Map>(
       root.resolve('Users/AuthenticateByName').toString(),

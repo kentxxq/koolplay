@@ -225,6 +225,23 @@ class AudioFiles {
     return 'http://127.0.0.1:${server.port}/$id.${s.format.toLowerCase()}';
   }
 
+  // Windows 分段读取尚未释放句柄时，短暂等待再重命名或清理临时文件。
+  Future<void> _finishPart(void Function() action) async {
+    for (var attempt = 0; ; attempt++) {
+      try {
+        action();
+        return;
+      } on FileSystemException catch (e) {
+        if (!Platform.isWindows ||
+            !const {5, 32}.contains(e.osError?.errorCode) ||
+            attempt >= 10) {
+          rethrow;
+        }
+        await Future.delayed(const Duration(milliseconds: 25));
+      }
+    }
+  }
+
   Future<void> download(Song s, CancelToken token) async {
     final dest = file(s), part = File('${dest.path}.part');
     try {
@@ -255,14 +272,21 @@ class AudioFiles {
           (_warming == s.url && current != s.url && _wanted?.url != s.url)) {
         throw const FormatException();
       }
-      part.renameSync(dest.path);
+      await _finishPart(() {
+        if (closed || token.isCancelled) throw const FormatException();
+        part.renameSync(dest.path);
+      });
       used += length;
       files[s.url] = s;
       trim();
       save();
       if (files.containsKey(s.url)) changed(s);
     } catch (_) {
-      if (part.existsSync()) part.deleteSync();
+      try {
+        if (part.existsSync()) await _finishPart(() => part.deleteSync());
+      } on FileSystemException {
+        // 仍被占用的临时文件留给下次初始化清理。
+      }
     } finally {
       active.remove(s.url);
     }

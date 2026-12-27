@@ -55,10 +55,13 @@ void main() {
       r.response.write('0123456789');
       await r.response.close();
     });
+    final cached = Completer<void>();
     AudioFiles make() {
       final v = Vault(db, dir, Dav(root, 'fake_user', 'fake_password'), () {});
       v.objects['${root}a.mp3'] = hash('a');
-      return AudioFiles(v, (_) {});
+      return AudioFiles(v, (song) {
+        if (song != null && !cached.isCompleted) cached.complete();
+      });
     }
 
     final l = make();
@@ -70,6 +73,8 @@ void main() {
     final res = await req.close();
     expect(res.statusCode, 206);
     expect(await utf8.decoder.bind(res).join(), '3456');
+    // 分段响应结束时，后台下载可能还没有提交完整缓存。
+    await cached.future.timeout(const Duration(seconds: 5));
     expect(count, 1);
     client.close(force: true);
     await origin.close(force: true);
